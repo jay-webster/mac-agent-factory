@@ -25,11 +25,60 @@ A reproducible, secret-free template for standing up a **hybrid MacBook + Apple 
 
 ---
 
+## Prerequisites & Machine Prep
+
+### 1. Hardware & Always-On Power (Host)
+- **Apple Silicon Unified Memory:** 48–64 GB+ recommended for running `qwen/qwen4-35b-a3b` MLX at 65k context alongside AgentAlloy embeddings/reranking; 24–32 GB works well with smaller models or tighter context (`LMS_CTX=32768`).
+- **Keep the Host Awake:** On the Mac Mini / Mac Studio, open **System Settings → Energy** (or **Displays / Lock Screen**) and enable **Prevent automatic sleeping when the display is off** and **Wake for network access**, or enforce via CLI:
+  ```bash
+  sudo pmset -a sleep 0 disksleep 0 womp 1
+  ```
+
+### 2. Base macOS Tooling (Both Macs)
+Install Xcode Command Line Tools and [Homebrew](https://brew.sh) on both machines:
+```bash
+xcode-select --install
+```
+
+### 3. SSH Setup (Key-Based Auth & Persistent Tunneling)
+1. **Enable Remote Login on the host:** **System Settings → General → Sharing → Remote Login** (allow your user).
+2. **Generate and install an Ed25519 key from your laptop:**
+   ```bash
+   ssh-keygen -t ed25519 -f ~/.ssh/id_ed25519
+   ssh-copy-id -i ~/.ssh/id_ed25519.pub <YOUR_MAC_USER>@<HOST_HOSTNAME>.local
+   ssh-add --apple-use-keychain ~/.ssh/id_ed25519
+   ```
+3. **Configure SSH multiplexing & tunnels:** Copy [`config/ssh/config.template`](config/ssh/config.template) into `~/.ssh/config` on your laptop, replace `<HOST_HOSTNAME>`, `<YOUR_MAC_USER>`, and `<TAILSCALE_IP>`, and test:
+   ```bash
+   ssh agent-host true
+   ```
+
+### 4. Tailscale (Optional — Remote / Travel Access)
+1. Install [Tailscale](https://tailscale.com) on both the laptop and host and sign into the same tailnet.
+2. On the host, print its Tailscale IPv4 address:
+   ```bash
+   tailscale ip -4
+   ```
+3. Paste that `100.x.y.z` address into `Host agent-host-tailscale` inside your laptop's `~/.ssh/config`. You can now use `ssh agent-host-tailscale` from anywhere off your LAN.
+
+### 5. LM Studio & Ollama Models (Host)
+1. Install [LM Studio](https://lmstudio.ai) on the host, open it once, and enable the `lms` CLI (`~/.lmstudio/bin`) from **Settings → Developer**.
+2. Download `qwen/qwen4-35b-a3b` (MLX 4-bit) — or customize `LMS_MODEL` / `LMS_CTX` in [`bin/lms-keepwarm.sh`](bin/lms-keepwarm.sh).
+3. *(Optional)* Pull Ollama fallback models after `./bootstrap.sh --role host` installs Ollama:
+   ```bash
+   ollama pull qwen3:latest
+   ollama pull gemma4:latest
+   ```
+
+### 6. Optional Accounts & API Keys
+- **OpenRouter (for `jev-decide`):** Create a key at [openrouter.ai/keys](https://openrouter.ai/keys) and store it on the host at `~/.config/openrouter/api_key` (`chmod 600`).
+- **Claude Code / Gemini CLI:** Authenticate interactively via `claude` / `gemini` logins, or store `ANTHROPIC_API_KEY` / `GEMINI_API_KEY` in `~/.config/secrets/env` (`chmod 600`).
+
+---
+
 ## Quick Start
 
 ### 1. Provision the Apple Silicon Host (Mac Mini / Mac Studio)
-
-Prerequisites on macOS: Xcode Command Line Tools (`xcode-select --install`), [Homebrew](https://brew.sh), LM Studio (with your local model downloaded), and SSH Remote Login enabled.
 
 ```bash
 git clone https://github.com/jay-webster/mac-agent-factory.git ~/Documents/mac-agent-factory
@@ -66,7 +115,20 @@ cd ~/Documents/mac-agent-factory
 ./bootstrap.sh --role laptop
 ```
 
-Adapt [`config/ssh/config.template`](config/ssh/config.template) into `~/.ssh/config` (replacing `<HOST_HOSTNAME>`, `<YOUR_MAC_USER>`, and `<TAILSCALE_IP>`) to enable persistent SSH multiplexing and automatic local port forwards for `:1234`, `:21434`, and `:48950`.
+### 3. Verify Your Setup
+
+Run these from your **laptop** once both machines are provisioned and `ssh agent-host` is connected:
+
+```bash
+# Verify forwarded host endpoints
+curl -fsS http://127.0.0.1:1234/v1/models
+curl -fsS http://127.0.0.1:48950/health   # if --with-agentalloy was run
+
+# Verify CLI tooling, security scanner, and remote Jev wrapper
+dev-tools-sync --check
+semgrep --version
+ssh agent-host 'jev-decide --state "test" --noul "ok=Is this a test?" --dry-run'
+```
 
 ---
 
