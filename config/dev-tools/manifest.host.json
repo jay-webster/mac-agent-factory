@@ -1,0 +1,22 @@
+{
+  "git_repos": [
+    {
+      "name": "trailofbits-skills",
+      "path": "~/.local/share/trailofbits-skills",
+      "remote": "origin",
+      "branch": "main"
+    }
+  ],
+  "uv_git_tags": [
+    {
+      "name": "agentalloy",
+      "repo_url": "https://github.com/nrmeyers/agentalloy.git",
+      "tag_prefix": "v",
+      "extras": [],
+      "with_packages": []
+    }
+  ],
+  "check_uv_pypi": true,
+  "check_npm_global": true,
+  "check_brew": false
+}

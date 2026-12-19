@@ -1,0 +1,20 @@
+{
+  "git_repos": [
+    {
+      "name": "example-internal-cli",
+      "path": "~/.local/share/team-tools/example-internal-cli",
+      "remote": "origin",
+      "branch": "main",
+      "post_update_group": "example-internal-cli",
+      "post_update_cmd": [
+        "uv",
+        "tool",
+        "install",
+        "--reinstall",
+        "--editable",
+        "~/.local/share/team-tools/example-internal-cli"
+      ]
+    }
+  ],
+  "uv_git_tags": []
+}

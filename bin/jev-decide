@@ -1,0 +1,242 @@
+#!/usr/bin/env python3
+"""Global CLI wrapper for TypeSafe Jev (typesafe/jev-1.16) via OpenRouter Decisions API."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+DEFAULT_ENDPOINT = "https://openrouter.ai/api/v1/decisions"
+DEFAULT_MODEL = "typesafe/jev-1.16"
+DEFAULT_KEY_FILE = Path.home() / ".config" / "openrouter" / "api_key"
+
+
+def _parse_key_file(path: Path) -> str:
+    if (path.stat().st_mode & 0o077) != 0:
+        print(
+            f"warning: key file {path} has permissive mode; recommend `chmod 600 {path}`",
+            file=sys.stderr,
+        )
+    for raw_line in path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[len("export ") :].strip()
+        if line.startswith("OPENROUTER_API_KEY="):
+            line = line[len("OPENROUTER_API_KEY=") :].strip()
+        if len(line) >= 2 and line[0] == line[-1] and line[0] in ("'", '"'):
+            line = line[1:-1].strip()
+        if line:
+            return line
+    return ""
+
+
+def _load_api_key() -> str:
+    env_key = os.environ.get("OPENROUTER_API_KEY", "").strip()
+    if env_key:
+        return env_key
+    key_file_env = os.environ.get("OPENROUTER_API_KEY_FILE", "").strip()
+    key_path = Path(key_file_env).expanduser() if key_file_env else DEFAULT_KEY_FILE
+    if key_path.is_file():
+        return _parse_key_file(key_path)
+    return ""
+
+
+def _parse_noul(spec: str) -> tuple[str, dict[str, str]]:
+    if "=" not in spec:
+        raise ValueError(f"--noul must be 'key=instructions', got: {spec!r}")
+    key, instructions = spec.split("=", 1)
+    key = key.strip()
+    instructions = instructions.strip()
+    if not key or not instructions:
+        raise ValueError(f"--noul key and instructions cannot be empty: {spec!r}")
+    return key, {"type": "noul", "instructions": instructions}
+
+
+def _split_criteria_spec(kind: str, spec: str) -> tuple[str, str, str]:
+    if "=" not in spec:
+        raise ValueError(f"--{kind} must be 'key=opt1,opt2,...:instructions', got: {spec!r}")
+    key, rest = spec.split("=", 1)
+    if ":" not in rest:
+        raise ValueError(f"--{kind} must be 'key=opt1,opt2,...:instructions', got: {spec!r}")
+    opts_raw, instructions = rest.split(":", 1)
+    key = key.strip()
+    instructions = instructions.strip()
+    if not key or not instructions:
+        raise ValueError(f"--{kind} requires non-empty key and instructions: {spec!r}")
+    return key, opts_raw, instructions
+
+
+def _parse_choice(spec: str) -> tuple[str, dict[str, object]]:
+    key, opts_raw, instructions = _split_criteria_spec("choice", spec)
+    criteria: dict[str, str] = {}
+    for raw_item in opts_raw.split(","):
+        item = raw_item.strip()
+        if not item:
+            continue
+        if "=" in item:
+            opt_key, opt_desc = item.split("=", 1)
+            opt_key = opt_key.strip()
+            opt_desc = opt_desc.strip()
+            if not opt_key or not opt_desc:
+                raise ValueError(f"--choice opt=desc entries must be non-empty: {spec!r}")
+        else:
+            opt_key = opt_desc = item
+        criteria[opt_key] = opt_desc
+    if len(criteria) < 2:
+        raise ValueError(f"--choice requires >=2 distinct comma-separated options: {spec!r}")
+    return key, {"type": "choice", "instructions": instructions, "criteria": criteria}
+
+
+def _parse_score(spec: str) -> tuple[str, dict[str, object]]:
+    key, opts_raw, instructions = _split_criteria_spec("score", spec)
+    levels = [o.strip() for o in opts_raw.split(",") if o.strip()]
+    if not (2 <= len(levels) <= 10):
+        raise ValueError(f"--score requires 2 to 10 comma-separated levels: {spec!r}")
+    return key, {"type": "score", "instructions": instructions, "criteria": levels}
+
+
+def _load_state(args: argparse.Namespace) -> str:
+    if args.state is not None:
+        return args.state
+    if args.state_file == "-":
+        return sys.stdin.read()
+    if args.state_file:
+        return Path(args.state_file).read_text(encoding="utf-8")
+    raise ValueError("Provide --state or --state-file (use '-' for stdin).")
+
+
+def _build_questions(args: argparse.Namespace) -> dict[str, object]:
+    questions: dict[str, object] = {}
+    if args.questions_json:
+        loaded = json.loads(args.questions_json)
+        if not isinstance(loaded, dict):
+            raise ValueError("--questions-json must decode to a JSON object")
+        questions.update(loaded)
+    if args.questions_file:
+        loaded = json.loads(Path(args.questions_file).read_text(encoding="utf-8"))
+        if not isinstance(loaded, dict):
+            raise ValueError("--questions-file must decode to a JSON object")
+        questions.update(loaded)
+    for spec in args.noul:
+        k, q = _parse_noul(spec)
+        questions[k] = q
+    for spec in args.choice:
+        k, q = _parse_choice(spec)
+        questions[k] = q
+    for spec in args.score:
+        k, q = _parse_score(spec)
+        questions[k] = q
+    if not questions:
+        raise ValueError(
+            "Specify at least one question via --noul, --choice, --score, --questions-json, or --questions-file."
+        )
+    return questions
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="jev-decide",
+        description="Evaluate input state against parallel typed questions using Jev via OpenRouter Decisions API.",
+    )
+    state_grp = parser.add_mutually_exclusive_group(required=True)
+    state_grp.add_argument("--state", help="Inline text or JSON string to evaluate.")
+    state_grp.add_argument("--state-file", help="Path to input file, or '-' to read stdin.")
+
+    parser.add_argument("--noul", action="append", default=[], help="Yes/no question: key=instructions")
+    parser.add_argument(
+        "--choice",
+        action="append",
+        default=[],
+        help="Categorical choice question: key=opt1,opt2,...:instructions (or opt=desc)",
+    )
+    parser.add_argument(
+        "--score",
+        action="append",
+        default=[],
+        help="Ordered rubric score question: key=low,med,high:instructions",
+    )
+    parser.add_argument("--questions-json", help="Raw JSON object mapping question keys to specs.")
+    parser.add_argument("--questions-file", help="Path to JSON file mapping question keys to specs.")
+    parser.add_argument(
+        "--model",
+        default=os.environ.get("JEV_MODEL", DEFAULT_MODEL),
+        help=f"OpenRouter model ID (default: {DEFAULT_MODEL}).",
+    )
+    parser.add_argument(
+        "--endpoint",
+        default=os.environ.get("JEV_ENDPOINT", DEFAULT_ENDPOINT),
+        help=f"Decisions endpoint URL (default: {DEFAULT_ENDPOINT}).",
+    )
+    parser.add_argument("--timeout", type=float, default=30.0, help="HTTP timeout in seconds (default: 30).")
+    parser.add_argument("--dry-run", action="store_true", help="Print JSON payload and exit without calling API.")
+    args = parser.parse_args(argv)
+
+    try:
+        state_text = _load_state(args)
+        questions = _build_questions(args)
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+    parsed_url = urllib.parse.urlparse(args.endpoint)
+    if parsed_url.scheme != "https" or not parsed_url.netloc:
+        print(f"error: --endpoint must be an https:// URL, got: {args.endpoint!r}", file=sys.stderr)
+        return 2
+
+    payload = {
+        "model": args.model,
+        "state": state_text,
+        "questions": questions,
+    }
+
+    if args.dry_run:
+        print(json.dumps(payload, indent=2))
+        return 0
+
+    api_key = _load_api_key()
+    if not api_key:
+        print(
+            f"error: OPENROUTER_API_KEY is not set and no key found in {DEFAULT_KEY_FILE}. "
+            f"Store your key in {DEFAULT_KEY_FILE} (`chmod 600 {DEFAULT_KEY_FILE}`) or set "
+            "OPENROUTER_API_KEY in your environment and retry.",
+            file=sys.stderr,
+        )
+        return 2
+
+    req = urllib.request.Request(
+        args.endpoint,
+        data=json.dumps(payload).encode("utf-8"),
+        method="POST",
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {api_key}",
+            "X-Title": "jev-decide-cli",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=args.timeout) as resp:
+            body = resp.read().decode("utf-8")
+            try:
+                print(json.dumps(json.loads(body), indent=2))
+            except json.JSONDecodeError:
+                print(body)
+            return 0
+    except urllib.error.HTTPError as exc:
+        err_body = exc.read().decode("utf-8", errors="replace")
+        print(f"error: OpenRouter HTTP {exc.code}: {err_body}", file=sys.stderr)
+        return 1
+    except urllib.error.URLError as exc:
+        print(f"error: network request failed: {exc.reason}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,16 @@
+# Example ~/.zshrc snippet for the Apple Silicon host (Mac Mini / Mac Studio).
+
+# Load machine-local secrets (chmod 600 ~/.config/secrets/env, never committed to git)
+if [[ -f "$HOME/.config/secrets/env" ]]; then
+  source "$HOME/.config/secrets/env"
+fi
+
+export PATH="$HOME/.local/bin:/opt/homebrew/bin:$HOME/.lmstudio/bin:$PATH"
+export OLLAMA_HOST="127.0.0.1:11434"
+export OPENAI_API_BASE="http://127.0.0.1:11434/v1"
+export OPENAI_API_KEY="ollama"
+
+# Zero-latency cached freshness notice populated daily by dev-tools-sync
+if [[ -o interactive ]] && [[ -s "$HOME/.cache/dev-tools-sync/status.txt" ]]; then
+  cat "$HOME/.cache/dev-tools-sync/status.txt"
+fi

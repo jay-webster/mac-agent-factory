@@ -1,0 +1,762 @@
+#!/usr/bin/env python3
+"""Global dev-tools freshness checker and opt-in updater across git, uv, npm, and brew."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import urllib.error
+import urllib.request
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+DEFAULT_MANIFEST = Path.home() / ".config" / "dev-tools" / "manifest.json"
+DEFAULT_CACHE_DIR = Path.home() / ".cache" / "dev-tools-sync"
+SEMVER_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)$")
+UV_TOOL_LINE_RE = re.compile(r"^([A-Za-z0-9._-]+)\s+v?(\S+)$")
+
+
+def _tool_env() -> Dict[str, str]:
+    env = os.environ.copy()
+    extra_bins = [
+        str(Path.home() / ".local" / "bin"),
+        "/opt/homebrew/bin",
+        "/usr/local/bin",
+    ]
+    current_parts = [p for p in env.get("PATH", "").split(os.pathsep) if p]
+    merged: List[str] = []
+    for p in extra_bins + current_parts:
+        if p not in merged:
+            merged.append(p)
+    env["PATH"] = os.pathsep.join(merged)
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    return env
+
+
+def _run(
+    cmd: List[str],
+    *,
+    timeout: float = 20.0,
+    env: Optional[Dict[str, str]] = None,
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        timeout=timeout,
+        env=env or _tool_env(),
+    )
+
+
+def _parse_semver(raw: str) -> Optional[Tuple[int, int, int]]:
+    m = SEMVER_RE.match(raw.strip())
+    if not m:
+        return None
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+
+
+def _compare_versions(current: str, latest: str) -> str:
+    cur_t = _parse_semver(current)
+    lat_t = _parse_semver(latest)
+    if cur_t is not None and lat_t is not None:
+        if lat_t > cur_t:
+            return "major-behind" if lat_t[0] > cur_t[0] else "outdated"
+        return "up-to-date"
+    if current.strip() == latest.strip():
+        return "up-to-date"
+    return "outdated"
+
+
+def _merge_unique_entries(base: List[Dict[str, Any]], extra: Any) -> List[Dict[str, Any]]:
+    if not isinstance(extra, list):
+        return base
+    seen = {str(item.get("name", "")).lower() for item in base if isinstance(item, dict)}
+    merged = list(base)
+    for item in extra:
+        if not isinstance(item, dict):
+            continue
+        key = str(item.get("name", "")).lower()
+        if key and key not in seen:
+            seen.add(key)
+            merged.append(item)
+    return merged
+
+
+def _load_manifest(path: Path) -> Dict[str, Any]:
+    if not path.is_file():
+        data: Dict[str, Any] = {
+            "git_repos": [],
+            "uv_git_tags": [],
+            "check_uv_pypi": True,
+            "check_npm_global": True,
+            "check_brew": False,
+        }
+    else:
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(loaded, dict):
+            raise ValueError(f"Manifest {path} must be a JSON object")
+        data = loaded
+
+    local_overlay = path.parent / "manifest.local.json"
+    if local_overlay.is_file() and local_overlay.resolve() != path.resolve():
+        overlay = json.loads(local_overlay.read_text(encoding="utf-8"))
+        if not isinstance(overlay, dict):
+            raise ValueError(f"Overlay manifest {local_overlay} must be a JSON object")
+        data["git_repos"] = _merge_unique_entries(list(data.get("git_repos", [])), overlay.get("git_repos"))
+        data["uv_git_tags"] = _merge_unique_entries(list(data.get("uv_git_tags", [])), overlay.get("uv_git_tags"))
+    return data
+
+
+def _check_git_repos(repos: List[Dict[str, Any]], env: Dict[str, str]) -> List[Dict[str, Any]]:
+    items: List[Dict[str, Any]] = []
+    for entry in repos:
+        name = str(entry["name"])
+        repo_path = Path(str(entry["path"])).expanduser()
+        remote = str(entry.get("remote", "origin"))
+        branch = str(entry.get("branch", "main"))
+        item: Dict[str, Any] = {
+            "name": name,
+            "source": "git",
+            "current": "-",
+            "latest": "-",
+            "status": "up-to-date",
+            "meta": {
+                "path": str(repo_path),
+                "remote": remote,
+                "branch": branch,
+                "post_update_group": entry.get("post_update_group"),
+                "post_update_cmd": entry.get("post_update_cmd"),
+                "dirty": False,
+                "current_branch": "",
+            },
+        }
+        if not (repo_path / ".git").exists() and not repo_path.is_dir():
+            item["status"] = "missing"
+            items.append(item)
+            continue
+        try:
+            head_short = _run(["git", "-C", str(repo_path), "rev-parse", "--short", "HEAD"], timeout=10, env=env)
+            head_full = _run(["git", "-C", str(repo_path), "rev-parse", "HEAD"], timeout=10, env=env)
+            cur_branch = _run(["git", "-C", str(repo_path), "branch", "--show-current"], timeout=10, env=env)
+            dirty = _run(["git", "-C", str(repo_path), "status", "--porcelain"], timeout=10, env=env)
+            if head_short.returncode != 0 or head_full.returncode != 0:
+                item["status"] = "error"
+                item["meta"]["error"] = (head_short.stderr or head_full.stderr).strip()
+                items.append(item)
+                continue
+
+            cur_sha = head_full.stdout.strip()
+            cur_short = head_short.stdout.strip()
+            actual_branch = cur_branch.stdout.strip()
+            is_dirty = bool(dirty.stdout.strip())
+            item["current"] = cur_short
+            item["meta"]["dirty"] = is_dirty
+            item["meta"]["current_branch"] = actual_branch
+
+            remote_res = _run(
+                ["git", "-C", str(repo_path), "ls-remote", remote, f"refs/heads/{branch}"],
+                timeout=15,
+                env=env,
+            )
+            if remote_res.returncode != 0 or not remote_res.stdout.strip():
+                item["status"] = "error"
+                item["meta"]["error"] = remote_res.stderr.strip() or f"refs/heads/{branch} not found on {remote}"
+                items.append(item)
+                continue
+
+            lat_sha = remote_res.stdout.strip().split()[0]
+            lat_short = lat_sha[: len(cur_short)]
+            item["latest"] = lat_short
+
+            if cur_sha != lat_sha:
+                notes: List[str] = []
+                if is_dirty:
+                    notes.append("dirty")
+                if actual_branch and actual_branch != branch:
+                    notes.append(f"branch:{actual_branch}")
+                item["status"] = f"behind ({', '.join(notes)})" if notes else "behind"
+            else:
+                notes = []
+                if is_dirty:
+                    notes.append("dirty")
+                if actual_branch and actual_branch != branch:
+                    notes.append(f"branch:{actual_branch}")
+                item["status"] = f"up-to-date ({', '.join(notes)})" if notes else "up-to-date"
+        except (OSError, subprocess.SubprocessError) as exc:
+            item["status"] = "error"
+            item["meta"]["error"] = str(exc)
+        items.append(item)
+    return items
+
+
+def _installed_uv_tools(env: Dict[str, str]) -> Tuple[Dict[str, str], Optional[str]]:
+    try:
+        res = _run(["uv", "tool", "list"], timeout=15, env=env)
+    except FileNotFoundError:
+        return {}, "uv not found"
+    except subprocess.SubprocessError as exc:
+        return {}, str(exc)
+    if res.returncode != 0:
+        return {}, res.stderr.strip() or "uv tool list failed"
+    tools: Dict[str, str] = {}
+    for line in res.stdout.splitlines():
+        if not line or line[0].isspace() or line.startswith("-"):
+            continue
+        m = UV_TOOL_LINE_RE.match(line.strip())
+        if m:
+            tools[m.group(1)] = m.group(2)
+    return tools, None
+
+
+def _check_uv_git_tags(
+    specs: List[Dict[str, Any]],
+    installed_uv: Dict[str, str],
+    env: Dict[str, str],
+) -> List[Dict[str, Any]]:
+    items: List[Dict[str, Any]] = []
+    lower_installed = {k.lower(): (k, v) for k, v in installed_uv.items()}
+
+    for entry in specs:
+        name = str(entry["name"])
+        repo_url = str(entry["repo_url"])
+        tag_prefix = str(entry.get("tag_prefix", "v"))
+        extras = [str(x) for x in entry.get("extras", [])]
+        with_packages = [str(x) for x in entry.get("with_packages", [])]
+
+        match = lower_installed.get(name.lower())
+        current = match[1] if match else "-"
+        item: Dict[str, Any] = {
+            "name": name,
+            "source": "uv-git",
+            "current": current,
+            "latest": "-",
+            "status": "not-installed" if not match else "up-to-date",
+            "meta": {
+                "repo_url": repo_url,
+                "tag_prefix": tag_prefix,
+                "extras": extras,
+                "with_packages": with_packages,
+                "latest_tag": "",
+            },
+        }
+        try:
+            res = _run(
+                ["git", "ls-remote", "--tags", "--sort=-v:refname", repo_url],
+                timeout=15,
+                env=env,
+            )
+            if res.returncode != 0:
+                item["status"] = "error"
+                item["meta"]["error"] = res.stderr.strip()
+                items.append(item)
+                continue
+
+            best_ver: Optional[Tuple[int, int, int]] = None
+            best_tag = ""
+            for line in res.stdout.splitlines():
+                parts = line.strip().split("\t")
+                if len(parts) != 2:
+                    continue
+                ref = parts[1]
+                if not ref.startswith("refs/tags/") or ref.endswith("^{}"):
+                    continue
+                tag = ref[len("refs/tags/") :]
+                if tag_prefix and not tag.startswith(tag_prefix):
+                    continue
+                ver_str = tag[len(tag_prefix) :] if tag_prefix else tag
+                ver_tuple = _parse_semver(ver_str)
+                if ver_tuple is None:
+                    continue
+                if best_ver is None or ver_tuple > best_ver:
+                    best_ver = ver_tuple
+                    best_tag = tag
+
+            if best_ver is None:
+                item["status"] = "error"
+                item["meta"]["error"] = f"no semver tags found at {repo_url}"
+                items.append(item)
+                continue
+
+            latest_ver_str = f"{best_ver[0]}.{best_ver[1]}.{best_ver[2]}"
+            item["latest"] = latest_ver_str
+            item["meta"]["latest_tag"] = best_tag
+            if match:
+                item["status"] = _compare_versions(current, latest_ver_str)
+        except (OSError, subprocess.SubprocessError) as exc:
+            item["status"] = "error"
+            item["meta"]["error"] = str(exc)
+        items.append(item)
+    return items
+
+
+def _is_non_pypi_uv_receipt(tool_name: str) -> bool:
+    receipt_dir = Path.home() / ".local" / "share" / "uv" / "tools"
+    for candidate in (tool_name, tool_name.lower(), tool_name.replace("_", "-")):
+        receipt = receipt_dir / candidate / "uv-receipt.toml"
+        if receipt.is_file():
+            text = receipt.read_text(encoding="utf-8", errors="replace")
+            if "editable =" in text or "directory =" in text or "git =" in text:
+                return True
+    return False
+
+
+def _check_uv_pypi(
+    installed_uv: Dict[str, str],
+    git_tag_names: List[str],
+) -> List[Dict[str, Any]]:
+    items: List[Dict[str, Any]] = []
+    skip_lower = {n.lower() for n in git_tag_names}
+    for name, current in sorted(installed_uv.items()):
+        if name.lower() in skip_lower or _is_non_pypi_uv_receipt(name):
+            continue
+        item: Dict[str, Any] = {
+            "name": name,
+            "source": "uv-pypi",
+            "current": current,
+            "latest": "-",
+            "status": "up-to-date",
+            "meta": {},
+        }
+        url = f"https://pypi.org/pypi/{name}/json"
+        req = urllib.request.Request(url, headers={"User-Agent": "dev-tools-sync/1.0"})
+        try:
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            latest = str(data.get("info", {}).get("version", "")).strip()
+            if not latest:
+                item["status"] = "error"
+                item["meta"]["error"] = "empty PyPI version"
+            else:
+                item["latest"] = latest
+                item["status"] = _compare_versions(current, latest)
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                item["status"] = "not-on-pypi"
+            else:
+                item["status"] = "error"
+                item["meta"]["error"] = f"HTTP {exc.code}"
+        except (urllib.error.URLError, json.JSONDecodeError, TimeoutError) as exc:
+            item["status"] = "error"
+            item["meta"]["error"] = str(exc)
+        items.append(item)
+    return items
+
+
+def _check_npm_global(env: Dict[str, str]) -> List[Dict[str, Any]]:
+    items: List[Dict[str, Any]] = []
+    try:
+        res = _run(["npm", "outdated", "-g", "--json"], timeout=20, env=env)
+    except FileNotFoundError:
+        return items
+    except subprocess.SubprocessError as exc:
+        return [
+            {
+                "name": "npm-global",
+                "source": "npm",
+                "current": "-",
+                "latest": "-",
+                "status": "error",
+                "meta": {"error": str(exc)},
+            }
+        ]
+
+    if res.returncode not in (0, 1):
+        return [
+            {
+                "name": "npm-global",
+                "source": "npm",
+                "current": "-",
+                "latest": "-",
+                "status": "error",
+                "meta": {"error": res.stderr.strip() or f"exit {res.returncode}"},
+            }
+        ]
+
+    raw = res.stdout.strip()
+    if not raw:
+        return items
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        return [
+            {
+                "name": "npm-global",
+                "source": "npm",
+                "current": "-",
+                "latest": "-",
+                "status": "error",
+                "meta": {"error": f"invalid npm JSON: {exc}"},
+            }
+        ]
+    if not isinstance(parsed, dict):
+        return items
+
+    for pkg, info in sorted(parsed.items()):
+        if not isinstance(info, dict):
+            continue
+        current = str(info.get("current") or "?")
+        latest = str(info.get("latest") or "?")
+        status = _compare_versions(current, latest)
+        if status == "up-to-date":
+            continue
+        items.append(
+            {
+                "name": pkg,
+                "source": "npm",
+                "current": current,
+                "latest": latest,
+                "status": status,
+                "meta": {"wanted": str(info.get("wanted") or latest)},
+            }
+        )
+    return items
+
+
+def _check_brew(env: Dict[str, str]) -> List[Dict[str, Any]]:
+    items: List[Dict[str, Any]] = []
+    try:
+        res = _run(["brew", "outdated", "--formula", "--verbose"], timeout=20, env=env)
+    except FileNotFoundError:
+        return items
+    except subprocess.SubprocessError as exc:
+        return [
+            {
+                "name": "brew",
+                "source": "brew",
+                "current": "-",
+                "latest": "-",
+                "status": "error",
+                "meta": {"error": str(exc)},
+            }
+        ]
+    if res.returncode != 0:
+        return [
+            {
+                "name": "brew",
+                "source": "brew",
+                "current": "-",
+                "latest": "-",
+                "status": "error",
+                "meta": {"error": res.stderr.strip() or f"exit {res.returncode}"},
+            }
+        ]
+    line_re = re.compile(r"^([^\s]+)\s+\(([^)]+)\)\s+[<|!=]+\s+(.+)$")
+    for raw_line in res.stdout.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        m = line_re.match(line)
+        if m:
+            name, current, latest = m.group(1), m.group(2), m.group(3)
+        else:
+            parts = line.split()
+            name = parts[0]
+            current, latest = "installed", "newer"
+        items.append(
+            {
+                "name": name,
+                "source": "brew",
+                "current": current,
+                "latest": latest,
+                "status": "outdated",
+                "meta": {},
+            }
+        )
+    return items
+
+
+def _is_actionable_status(status: str) -> bool:
+    return status == "behind" or status.startswith("behind (") or status in ("outdated", "major-behind")
+
+
+def _run_check(manifest: Dict[str, Any], include_brew: bool, env: Dict[str, str]) -> List[Dict[str, Any]]:
+    items: List[Dict[str, Any]] = []
+    git_repos = manifest.get("git_repos", [])
+    uv_git_tags = manifest.get("uv_git_tags", [])
+    items.extend(_check_git_repos(git_repos, env))
+
+    installed_uv, uv_err = _installed_uv_tools(env)
+    if uv_err and (uv_git_tags or manifest.get("check_uv_pypi", True)):
+        items.append(
+            {
+                "name": "uv",
+                "source": "uv",
+                "current": "-",
+                "latest": "-",
+                "status": "error",
+                "meta": {"error": uv_err},
+            }
+        )
+    else:
+        if uv_git_tags:
+            items.extend(_check_uv_git_tags(uv_git_tags, installed_uv, env))
+        if manifest.get("check_uv_pypi", True):
+            items.extend(_check_uv_pypi(installed_uv, [str(x["name"]) for x in uv_git_tags]))
+
+    if manifest.get("check_npm_global", True):
+        items.extend(_check_npm_global(env))
+
+    if include_brew or manifest.get("check_brew", False):
+        items.extend(_check_brew(env))
+
+    return items
+
+
+def _write_cache(items: List[Dict[str, Any]], cache_dir: Path) -> None:
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    report = {
+        "checked_at": datetime.now(timezone.utc).isoformat(),
+        "items": items,
+    }
+    (cache_dir / "report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+
+    stale = [it for it in items if _is_actionable_status(str(it["status"]))]
+    status_path = cache_dir / "status.txt"
+    if not stale:
+        status_path.write_text("", encoding="utf-8")
+        return
+
+    labels: List[str] = []
+    for it in stale[:5]:
+        suffix = " [major]" if it["status"] == "major-behind" else ""
+        labels.append(f"{it['name']}{suffix}")
+    more = f" (+{len(stale) - 5} more)" if len(stale) > 5 else ""
+    noun = "update" if len(stale) == 1 else "updates"
+    line = f"[dev-tools] {len(stale)} {noun} available ({', '.join(labels)}{more}) — run: dev-tools-sync --check\n"
+    status_path.write_text(line, encoding="utf-8")
+
+
+def _print_table(items: List[Dict[str, Any]]) -> None:
+    if not items:
+        print("No tools configured or detected.")
+        return
+    headers = ("TOOL", "SOURCE", "CURRENT", "LATEST", "STATUS")
+    rows = [(it["name"], it["source"], it["current"], it["latest"], it["status"]) for it in items]
+    widths = [max(len(h), *(len(str(r[i])) for r in rows)) for i, h in enumerate(headers)]
+    fmt = "  ".join(f"{{:<{w}}}" for w in widths)
+    print(fmt.format(*headers))
+    print(fmt.format(*("-" * w for w in widths)))
+    for r in rows:
+        print(fmt.format(*r))
+
+    stale = [it for it in items if _is_actionable_status(str(it["status"]))]
+    errors = [it for it in items if it["status"] == "error"]
+    print()
+    print(f"Summary: {len(items)} checked, {len(stale)} update(s) available, {len(errors)} error(s).")
+    for it in errors:
+        err = it.get("meta", {}).get("error", "")
+        if err:
+            print(f"  error [{it['name']}]: {err}", file=sys.stderr)
+
+
+def _run_apply(
+    items: List[Dict[str, Any]],
+    *,
+    only: List[str],
+    allow_major: bool,
+    include_brew: bool,
+    env: Dict[str, str],
+) -> int:
+    only_set = {x.lower() for x in only}
+    selected = [it for it in items if not only_set or str(it["name"]).lower() in only_set]
+
+    if only_set:
+        matched = {str(it["name"]).lower() for it in selected}
+        missing = sorted(only_set - matched)
+        if missing:
+            print(f"error: --only matched no configured tools: {', '.join(missing)}", file=sys.stderr)
+            return 2
+
+    failures = 0
+    triggered_groups: Dict[str, List[str]] = {}
+
+    for it in selected:
+        name = str(it["name"])
+        source = str(it["source"])
+        status = str(it["status"])
+        meta = it.get("meta", {})
+
+        if not _is_actionable_status(status):
+            continue
+
+        if source == "git":
+            if meta.get("dirty"):
+                print(f"[skip] {name}: working tree has local changes ({meta.get('path')})")
+                continue
+            target_branch = str(meta.get("branch", "main"))
+            cur_branch = str(meta.get("current_branch", ""))
+            if cur_branch and cur_branch != target_branch:
+                print(f"[skip] {name}: on branch {cur_branch!r}, expected {target_branch!r}")
+                continue
+            repo_path = str(meta["path"])
+            before = _run(["git", "-C", repo_path, "rev-parse", "HEAD"], timeout=10, env=env).stdout.strip()
+            print(f"[git] pulling {name} ({meta['remote']}/{target_branch})...")
+            res = _run(["git", "-C", repo_path, "pull", "--ff-only", str(meta["remote"]), target_branch], timeout=60, env=env)
+            if res.returncode != 0:
+                print(f"[fail] {name}: {res.stderr.strip()}", file=sys.stderr)
+                failures += 1
+                continue
+            after = _run(["git", "-C", repo_path, "rev-parse", "HEAD"], timeout=10, env=env).stdout.strip()
+            print(f"[ok] {name}: {before[:7]} -> {after[:7]}")
+            group = meta.get("post_update_group")
+            cmd = meta.get("post_update_cmd")
+            if before != after and group and isinstance(cmd, list) and cmd:
+                triggered_groups[str(group)] = [str(c) for c in cmd]
+
+        elif source == "uv-git":
+            if status == "major-behind" and not allow_major:
+                print(f"[skip] {name}: {it['current']} -> {it['latest']} is a major upgrade (re-run with --allow-major)")
+                continue
+            extras = meta.get("extras") or []
+            extras_part = f"[{','.join(extras)}]" if extras else ""
+            pkg_spec = f"{name}{extras_part} @ git+{meta['repo_url']}@{meta['latest_tag']}"
+            cmd = ["uv", "tool", "install", "--force"]
+            for w in meta.get("with_packages") or []:
+                cmd.extend(["--with", str(w)])
+            cmd.append(pkg_spec)
+            print(f"[uv-git] upgrading {name} to {meta['latest_tag']}...")
+            res = _run(cmd, timeout=300, env=env)
+            if res.returncode != 0:
+                print(f"[fail] {name}: {res.stderr.strip()}", file=sys.stderr)
+                failures += 1
+            else:
+                print(f"[ok] {name}: updated to {meta['latest_tag']}")
+
+        elif source == "uv-pypi":
+            if status == "major-behind" and not allow_major:
+                print(f"[skip] {name}: {it['current']} -> {it['latest']} is a major upgrade (re-run with --allow-major)")
+                continue
+            print(f"[uv-pypi] upgrading {name}...")
+            res = _run(["uv", "tool", "upgrade", name], timeout=180, env=env)
+            if res.returncode != 0:
+                print(f"[fail] {name}: {res.stderr.strip()}", file=sys.stderr)
+                failures += 1
+            else:
+                print(f"[ok] {name}: upgraded")
+
+        elif source == "npm":
+            if name == "npm":
+                print(f"[skip] npm: upgrade npm manually (`npm install -g npm@latest`) if desired")
+                continue
+            if status == "major-behind" and not allow_major:
+                print(f"[skip] {name}: {it['current']} -> {it['latest']} is a major upgrade (re-run with --allow-major)")
+                continue
+            target = f"{name}@{it['latest']}"
+            print(f"[npm] installing {target}...")
+            res = _run(["npm", "install", "-g", target], timeout=180, env=env)
+            if res.returncode != 0:
+                print(f"[fail] {name}: {res.stderr.strip()}", file=sys.stderr)
+                failures += 1
+            else:
+                print(f"[ok] {name}: updated to {it['latest']}")
+
+        elif source == "brew":
+            if not include_brew:
+                print(f"[skip] {name}: brew updates are report-only unless --include-brew is passed")
+                continue
+            print(f"[brew] upgrading {name}...")
+            res = _run(["brew", "upgrade", name], timeout=300, env=env)
+            if res.returncode != 0:
+                print(f"[fail] {name}: {res.stderr.strip()}", file=sys.stderr)
+                failures += 1
+            else:
+                print(f"[ok] {name}: upgraded")
+
+    for group, raw_cmd in triggered_groups.items():
+        expanded = [os.path.expanduser(arg) for arg in raw_cmd]
+        print(f"[post-update:{group}] running: {' '.join(expanded)}")
+        res = _run(expanded, timeout=300, env=env)
+        if res.returncode != 0:
+            print(f"[fail] post-update {group}: {res.stderr.strip()}", file=sys.stderr)
+            failures += 1
+        else:
+            print(f"[ok] post-update {group} complete")
+
+    return 1 if failures else 0
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="dev-tools-sync",
+        description="Check and optionally apply updates for local git tool clones, uv tools, npm globals, and brew formulas.",
+    )
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--check", action="store_true", help="Check tool freshness only (default).")
+    mode.add_argument("--apply", action="store_true", help="Apply safe updates for outdated tools.")
+
+    parser.add_argument(
+        "--manifest",
+        default=os.environ.get("DEV_TOOLS_MANIFEST", str(DEFAULT_MANIFEST)),
+        help=f"Path to manifest JSON (default: {DEFAULT_MANIFEST}).",
+    )
+    parser.add_argument(
+        "--only",
+        action="append",
+        default=[],
+        help="With --apply, restrict upgrades to specific tool name(s).",
+    )
+    parser.add_argument(
+        "--allow-major",
+        action="store_true",
+        help="With --apply, allow major-version upgrades for uv and npm tools.",
+    )
+    parser.add_argument("--brew", action="store_true", help="Also check outdated Homebrew formulas.")
+    parser.add_argument(
+        "--include-brew",
+        action="store_true",
+        help="With --apply, also run `brew upgrade` on outdated formulas.",
+    )
+    parser.add_argument(
+        "--write-cache",
+        action="store_true",
+        help=f"Write JSON report and single-line status notice under {DEFAULT_CACHE_DIR}.",
+    )
+    parser.add_argument("--json", action="store_true", help="Emit machine-readable JSON check output.")
+    args = parser.parse_args(argv)
+
+    manifest_path = Path(args.manifest).expanduser()
+    try:
+        manifest = _load_manifest(manifest_path)
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        print(f"error: failed to load manifest {manifest_path}: {exc}", file=sys.stderr)
+        return 2
+
+    env = _tool_env()
+    include_brew = bool(args.brew or args.include_brew)
+    items = _check_manifest_items(manifest, include_brew, env)
+
+    if args.apply:
+        apply_rc = _run_apply(
+            items,
+            only=args.only,
+            allow_major=args.allow_major,
+            include_brew=args.include_brew,
+            env=env,
+        )
+        if args.write_cache:
+            refreshed = _check_manifest_items(manifest, include_brew, env)
+            _write_cache(refreshed, DEFAULT_CACHE_DIR)
+        return apply_rc
+
+    if args.write_cache:
+        _write_cache(items, DEFAULT_CACHE_DIR)
+
+    if args.json:
+        print(json.dumps({"checked_at": datetime.now(timezone.utc).isoformat(), "items": items}, indent=2))
+    else:
+        _print_table(items)
+    return 0
+
+
+def _check_manifest_items(manifest: Dict[str, Any], include_brew: bool, env: Dict[str, str]) -> List[Dict[str, Any]]:
+    return _run_check(manifest, include_brew, env)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

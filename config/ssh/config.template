@@ -1,0 +1,33 @@
+Host agent-host
+    HostName <HOST_HOSTNAME>.local
+    User <YOUR_MAC_USER>
+    IdentityFile ~/.ssh/id_ed25519
+    IdentitiesOnly yes
+    AddKeysToAgent yes
+    UseKeychain yes
+    ServerAliveInterval 30
+    ServerAliveCountMax 3
+    ControlMaster auto
+    ControlPath ~/.ssh/cm-%r@%h:%p
+    ControlPersist 24h
+    ExitOnForwardFailure no
+    LocalForward 127.0.0.1:1234 127.0.0.1:1234
+    LocalForward 127.0.0.1:21434 127.0.0.1:11434
+    LocalForward 127.0.0.1:48950 127.0.0.1:48950
+
+Host agent-host-tailscale
+    HostName <TAILSCALE_IP>
+    User <YOUR_MAC_USER>
+    IdentityFile ~/.ssh/id_ed25519
+    IdentitiesOnly yes
+    AddKeysToAgent yes
+    UseKeychain yes
+    ServerAliveInterval 30
+    ServerAliveCountMax 3
+    ControlMaster auto
+    ControlPath ~/.ssh/cm-%r@%h:%p
+    ControlPersist 24h
+    ExitOnForwardFailure no
+    LocalForward 127.0.0.1:1234 127.0.0.1:1234
+    LocalForward 127.0.0.1:21434 127.0.0.1:11434
+    LocalForward 127.0.0.1:48950 127.0.0.1:48950

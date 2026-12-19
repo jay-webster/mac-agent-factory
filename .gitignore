@@ -1,0 +1,9 @@
+.DS_Store
+.env
+*.env
+!shell/secrets.env.example
+manifest.local.json
+secrets/
+*.key
+*.pem
+*.bak
