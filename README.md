@@ -147,7 +147,18 @@ dev-tools-sync --check
 
 ## Optional Ecosystem Extras
 
-Depending on your workflow, you may also want to install:
+### Open-Source Spec-Driven Development (SDD)
+- **GitHub Spec Kit (`specify-cli`):** Structured SDD slash commands (`/speckit.constitution`, `/speckit.specify`, `/speckit.plan`, `/speckit.tasks`, `/speckit.implement`) across Claude Code, Gemini CLI, and Copilot. Install directly via `uv` or pass `--with-speckit` to `./bootstrap.sh`:
+  ```bash
+  uv tool install specify-cli --from git+https://github.com/github/spec-kit.git
+  ```
+- **OpenSpec (`@fission-ai/openspec`):** Lightweight, low-ceremony incremental change specs for existing repositories:
+  ```bash
+  npm install -g @fission-ai/openspec@latest
+  ```
+- **Automated Rule Verification:** Pair either SDD spec workflow with `semgrep` for deterministic checks and `jev-decide --noul` (or local LM Studio on `:1234`) for automated diff-level rule checks.
+
+### Context, Browser & Code Graph Tools
 - **Context7 docs skill:** `npx ctx7 skills install /upstash/context7 ctx7` (included via `ctx7` npm package on `--role laptop`)
 - **Playwright CLI skill:** `playwright-cli install --skills`
 - **Code/doc knowledge graph:** `graphifyy` (installed on `--role laptop`)
@@ -157,6 +168,8 @@ Depending on your workflow, you may also want to install:
 ## Upstream Attribution
 
 - [AgentAlloy](https://github.com/nrmeyers/agentalloy) (MIT)
+- [GitHub Spec Kit](https://github.com/github/spec-kit)
+- [OpenSpec](https://github.com/Fission-AI/OpenSpec)
 - [Trail of Bits Security Skills](https://github.com/trailofbits/skills) (`differential-review`, `supply-chain-risk-auditor`, `insecure-defaults`)
 - [Pi Coding Agent](https://github.com/badlogic/pi-mono)
 - [Semgrep](https://github.com/semgrep/semgrep)

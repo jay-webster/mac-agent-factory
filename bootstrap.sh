@@ -8,6 +8,7 @@ ROLE=""
 DRY_RUN=0
 SKIP_BREW=0
 WITH_AGENTALLOY=0
+WITH_SPECKIT=0
 FORCE_CONFIGS=0
 
 usage() {
@@ -19,6 +20,7 @@ Options:
   --dry-run             Print planned actions without modifying the system.
   --skip-brew           Skip Homebrew Brewfile installation.
   --with-agentalloy     Install AgentAlloy v11.2.1 (native Apple Silicon Metal, ulimit -n 10240).
+  --with-speckit        Install GitHub Spec Kit (`specify-cli`) for Spec-Driven Development.
   --force-configs       Overwrite existing ~/.claude/settings.json if present.
   -h, --help            Show this help message.
 EOF
@@ -30,6 +32,7 @@ while [[ $# -gt 0 ]]; do
     --dry-run) DRY_RUN=1; shift ;;
     --skip-brew) SKIP_BREW=1; shift ;;
     --with-agentalloy) WITH_AGENTALLOY=1; shift ;;
+    --with-speckit) WITH_SPECKIT=1; shift ;;
     --force-configs) FORCE_CONFIGS=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "Unknown argument: $1" >&2; usage; exit 2 ;;
@@ -135,6 +138,9 @@ if command -v uv >/dev/null 2>&1 || [[ "$DRY_RUN" -eq 1 ]]; then
   else
     run uv tool install graphifyy
     run uv tool install pyrefly
+  fi
+  if [[ "$WITH_SPECKIT" -eq 1 ]]; then
+    run uv tool install specify-cli --from git+https://github.com/github/spec-kit.git
   fi
 else
   echo "[warn] uv not found; skipping uv tool installs"
