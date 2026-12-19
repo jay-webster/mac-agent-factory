@@ -20,6 +20,7 @@ A reproducible, secret-free template for standing up a **hybrid MacBook + Apple 
 - **Local Reasoning & Coding (`pi` + LM Studio + Ollama):** Configured in [`config/pi/models.json`](config/pi/models.json) with `qwen/qwen4-35b-a3b` (MLX 4-bit, 65k context), `qwen3.8-27b`, and `gemma-4-31b-it-qat` on port `1234`, plus Ollama fallbacks on `11434`, kept warm by [`bin/lms-keepwarm.sh`](bin/lms-keepwarm.sh) and `com.agentfactory.lms-server`.
 - **Fast Structured Decisions (`jev-decide`):** Zero-dependency Python 3.9+ CLI ([`bin/jev-decide`](bin/jev-decide)) for TypeSafe `typesafe/jev-1.16` via OpenRouter's `/api/v1/decisions` API (`noul`, `choice`, `score`), reading `~/.config/openrouter/api_key` cleanly in non-interactive SSH shells and background workers.
 - **Security Scanning & Defensive Skills:** `semgrep` (`uv tool`, Python 3.12) plus lazy-loaded skills for [`differential-review`](https://github.com/trailofbits/skills), [`supply-chain-risk-auditor`](https://github.com/trailofbits/skills), and [`insecure-defaults`](skills/insecure-defaults/SKILL.md).
+- **Local PR & Diff Reviewer ([`bin/local-bugbot`](bin/local-bugbot)):** Zero-dependency open-source bug reviewer combining deterministic `semgrep` scans with `qwen/qwen4-35b-a3b` on LM Studio (`:1234`)—reviews local branches (`--base main`), staged changes (`--staged`), or GitHub PRs (`--pr <num> --post`) at `$0` cost.
 - **Dynamic Context & Code Graph (Optional `--with-agentalloy`):** Native Apple Silicon Metal setup for [AgentAlloy](https://github.com/nrmeyers/agentalloy) v11 (`:48950–48953`) with macOS open-file limits raised (`ulimit -n 10240`, `SoftResourceLimits.NumberOfFiles = 10240`).
 - **Drift Detection (`dev-tools-sync`):** Checks git tool clones, tag-pinned `uv` git tools, PyPI `uv` tools, and global `npm` packages with opt-in upgrades (`--apply` / `--allow-major`) and a zero-latency cached shell login notice.
 
@@ -124,10 +125,16 @@ Run these from your **laptop** once both machines are provisioned and `ssh agent
 curl -fsS http://127.0.0.1:1234/v1/models
 curl -fsS http://127.0.0.1:48950/health   # if --with-agentalloy was run
 
-# Verify CLI tooling, security scanner, and remote Jev wrapper
+# Verify CLI tooling, security scanner, local reviewer, and remote Jev wrapper
 dev-tools-sync --check
 semgrep --version
+local-bugbot --base main --dry-run
 ssh agent-host 'jev-decide --state "test" --noul "ok=Is this a test?" --dry-run'
+
+# Run local-bugbot against staged changes, a branch diff, or post to a GitHub PR
+local-bugbot --staged
+local-bugbot --base main
+local-bugbot --pr 12 --post
 ```
 
 ---
@@ -158,6 +165,10 @@ dev-tools-sync --check
   ```
 - **Automated Rule Verification:** Pair either SDD spec workflow with `semgrep` for deterministic checks and `jev-decide --noul` (or local LM Studio on `:1234`) for automated diff-level rule checks.
 
+### Automated GitHub PR Review Bot (External Action)
+If you want an external GitHub Actions bot that posts inline PR comments automatically on every push instead of running `local-bugbot` on demand:
+- **Qodo Merge / PR-Agent OSS (`qodo-ai/pr-agent`):** Mature open-source PR reviewer powered by LiteLLM, supporting local Ollama/OpenAI-compatible models via self-hosted runners or standard cloud API keys in GitHub Actions.
+
 ### Context, Browser & Code Graph Tools
 - **Context7 docs skill:** `npx ctx7 skills install /upstash/context7 ctx7` (included via `ctx7` npm package on `--role laptop`)
 - **Playwright CLI skill:** `playwright-cli install --skills`
@@ -170,6 +181,7 @@ dev-tools-sync --check
 - [AgentAlloy](https://github.com/nrmeyers/agentalloy) (MIT)
 - [GitHub Spec Kit](https://github.com/github/spec-kit)
 - [OpenSpec](https://github.com/Fission-AI/OpenSpec)
+- [Qodo Merge / PR-Agent OSS](https://github.com/qodo-ai/pr-agent)
 - [Trail of Bits Security Skills](https://github.com/trailofbits/skills) (`differential-review`, `supply-chain-risk-auditor`, `insecure-defaults`)
 - [Pi Coding Agent](https://github.com/badlogic/pi-mono)
 - [Semgrep](https://github.com/semgrep/semgrep)

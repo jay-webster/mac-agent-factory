@@ -111,7 +111,7 @@ fi
 
 # 3. Global scripts in ~/.local/bin
 echo "==> Installing CLI scripts into ~/.local/bin"
-for script in dev-tools-sync jev-decide; do
+for script in dev-tools-sync jev-decide local-bugbot; do
   run cp "$SCRIPT_DIR/bin/$script" "$HOME/.local/bin/$script"
   run chmod 755 "$HOME/.local/bin/$script"
 done

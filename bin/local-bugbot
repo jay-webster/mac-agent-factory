@@ -1,0 +1,450 @@
+#!/usr/bin/env python3
+"""Open-source local diff reviewer (semgrep + local LLM via LM Studio or Ollama)."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+DEFAULT_ENDPOINT = "http://127.0.0.1:1234/v1"
+DEFAULT_MODEL = "qwen/qwen4-35b-a3b"
+SEV_RANK = {"high": 3, "medium": 2, "low": 1}
+FAIL_THRESHOLDS = {"none": 99, "high": 3, "medium": 2, "low": 1}
+
+SYSTEM_PROMPT = """You are a strict, high-signal code bug reviewer reviewing a git diff.
+Report ONLY real, high-confidence issues introduced or exposed by the diff:
+- Logic bugs, incorrect conditions, off-by-one/null/None handling, unhandled exceptions
+- Security vulnerabilities (injection, auth bypass, path traversal, secret exposure, unsafe defaults)
+- Concurrency races, resource leaks, broken error paths, or regressions
+
+Do NOT report formatting, naming preferences, docstrings, comments, type-hint style nitpicks, or speculative "what-ifs" without concrete defect evidence.
+
+Respond ONLY with a valid JSON object matching this exact schema (no prose before or after):
+{
+  "summary": "1-2 sentence overall assessment",
+  "findings": [
+    {
+      "severity": "high|medium|low",
+      "file": "path/to/file.py",
+      "line": 42,
+      "title": "Short defect title",
+      "explanation": "Why this is broken or unsafe in this diff",
+      "fix": "Concise concrete fix"
+    }
+  ]
+}
+If there are no bugs or security defects, return {"summary": "No defects found.", "findings": []}.
+"""
+
+
+def _run(
+    cmd: List[str],
+    *,
+    cwd: Path,
+    timeout: float = 30.0,
+    stdin_text: Optional[str] = None,
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        cmd,
+        cwd=str(cwd),
+        input=stdin_text,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        timeout=timeout,
+        env=os.environ.copy(),
+    )
+
+
+def _git_ref_exists(repo: Path, ref: str) -> bool:
+    res = _run(["git", "rev-parse", "--verify", "--quiet", ref], cwd=repo, timeout=10)
+    return res.returncode == 0
+
+
+def _collect_diff(repo: Path, args: argparse.Namespace) -> Tuple[str, str, List[str]]:
+    """Return (diff_label, diff_text, existing_changed_files)."""
+    if args.pr is not None:
+        pr_str = str(args.pr)
+        diff_res = _run(["gh", "pr", "diff", pr_str], cwd=repo, timeout=30)
+        if diff_res.returncode != 0:
+            raise RuntimeError(f"gh pr diff {pr_str} failed: {diff_res.stderr.strip()}")
+        files_res = _run(
+            ["gh", "pr", "view", pr_str, "--json", "files", "--jq", ".files[].path"],
+            cwd=repo,
+            timeout=20,
+        )
+        raw_files = files_res.stdout.splitlines() if files_res.returncode == 0 else []
+        label = f"PR #{pr_str}"
+    elif args.staged:
+        diff_res = _run(["git", "diff", "--cached", "--unified=5"], cwd=repo, timeout=30)
+        if diff_res.returncode != 0:
+            raise RuntimeError(f"git diff --cached failed: {diff_res.stderr.strip()}")
+        files_res = _run(
+            ["git", "diff", "--cached", "--name-only", "--diff-filter=ACMR"],
+            cwd=repo,
+            timeout=15,
+        )
+        raw_files = files_res.stdout.splitlines() if files_res.returncode == 0 else []
+        label = "staged changes"
+    else:
+        base = args.base
+        if not base:
+            for candidate in ("origin/main", "main", "HEAD~1"):
+                if _git_ref_exists(repo, candidate):
+                    probe = _run(["git", "diff", "--quiet", f"{candidate}...HEAD"], cwd=repo, timeout=15)
+                    if probe.returncode == 1:
+                        base = candidate
+                        break
+            if not base:
+                base = "HEAD~1" if _git_ref_exists(repo, "HEAD~1") else ""
+        if not base:
+            diff_res = _run(["git", "diff", "--unified=5"], cwd=repo, timeout=30)
+            files_res = _run(
+                ["git", "diff", "--name-only", "--diff-filter=ACMR"],
+                cwd=repo,
+                timeout=15,
+            )
+            label = "working tree"
+        else:
+            diff_res = _run(["git", "diff", f"{base}...HEAD", "--unified=5"], cwd=repo, timeout=30)
+            files_res = _run(
+                ["git", "diff", f"{base}...HEAD", "--name-only", "--diff-filter=ACMR"],
+                cwd=repo,
+                timeout=15,
+            )
+            label = f"{base}...HEAD"
+        if diff_res.returncode != 0:
+            raise RuntimeError(f"git diff failed: {diff_res.stderr.strip()}")
+        raw_files = files_res.stdout.splitlines() if files_res.returncode == 0 else []
+
+    existing = [f.strip() for f in raw_files if f.strip() and (repo / f.strip()).is_file()]
+    return label, diff_res.stdout, existing
+
+
+def _run_semgrep(repo: Path, files: List[str]) -> Tuple[List[Dict[str, Any]], Optional[str]]:
+    if not files or not shutil.which("semgrep"):
+        return [], None
+    cmd = ["semgrep", "scan", "--metrics=off", "--json", "--config", "auto", *files]
+    try:
+        res = _run(cmd, cwd=repo, timeout=90)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return [], f"semgrep skipped ({exc})"
+    if res.returncode not in (0, 1):
+        err = res.stderr.strip() or f"exit {res.returncode}"
+        return [], f"semgrep skipped ({err})"
+    try:
+        data = json.loads(res.stdout or "{}")
+    except json.JSONDecodeError as exc:
+        return [], f"semgrep JSON parse failed ({exc})"
+
+    sev_map = {"ERROR": "high", "WARNING": "medium", "INFO": "low"}
+    findings: List[Dict[str, Any]] = []
+    for item in data.get("results", []):
+        if not isinstance(item, dict):
+            continue
+        extra = item.get("extra") or {}
+        raw_sev = str(extra.get("severity", "WARNING")).upper()
+        sev = sev_map.get(raw_sev, "medium")
+        start = item.get("start") or {}
+        check_id = str(item.get("check_id", "semgrep-rule"))
+        msg = str(extra.get("message", "")).strip()
+        findings.append(
+            {
+                "source": "semgrep",
+                "severity": sev,
+                "file": str(item.get("path", "")),
+                "line": int(start.get("line", 0) or 0),
+                "title": check_id.split(".")[-1],
+                "explanation": msg or check_id,
+                "fix": "",
+            }
+        )
+    return findings, None
+
+
+def _extract_json_object(raw: str) -> Dict[str, Any]:
+    cleaned = re.sub(r"<think>.*?</think>", "", raw, flags=re.DOTALL).strip()
+    fence_match = re.search(r"```(?:json)?\s*(\{.*\})\s*```", cleaned, flags=re.DOTALL)
+    if fence_match:
+        cleaned = fence_match.group(1).strip()
+    else:
+        first = cleaned.find("{")
+        last = cleaned.rfind("}")
+        if first != -1 and last > first:
+            cleaned = cleaned[first : last + 1]
+    parsed = json.loads(cleaned)
+    if not isinstance(parsed, dict):
+        raise ValueError("LLM response decoded to non-object JSON")
+    return parsed
+
+
+def _run_llm_review(
+    *,
+    endpoint: str,
+    model: str,
+    api_key: str,
+    label: str,
+    diff_text: str,
+    semgrep_findings: List[Dict[str, Any]],
+    max_diff_chars: int,
+    timeout: float,
+) -> Tuple[str, List[Dict[str, Any]]]:
+    if len(diff_text) > max_diff_chars:
+        diff_body = diff_text[:max_diff_chars] + "\n\n[... diff truncated ...]\n"
+    else:
+        diff_body = diff_text
+
+    semgrep_note = ""
+    if semgrep_findings:
+        semgrep_note = (
+            "\n\nDeterministic Semgrep hits already found (avoid repeating verbatim unless adding deeper context):\n"
+            + json.dumps(semgrep_findings, indent=2)
+        )
+
+    user_prompt = f"Review diff for `{label}`:\n\n```diff\n{diff_body}\n```{semgrep_note}"
+    payload = {
+        "model": model,
+        "temperature": 0.1,
+        "max_tokens": 4096,
+        "messages": [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": user_prompt},
+        ],
+    }
+    url = f"{endpoint.rstrip('/')}/chat/completions"
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        method="POST",
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {api_key}",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        body = json.loads(resp.read().decode("utf-8"))
+
+    choices = body.get("choices") or []
+    if not choices:
+        raise RuntimeError(f"LLM returned no choices: {body}")
+    content = str(choices[0].get("message", {}).get("content") or "")
+    parsed = _extract_json_object(content)
+    summary = str(parsed.get("summary") or "").strip()
+
+    findings: List[Dict[str, Any]] = []
+    for raw_item in parsed.get("findings") or []:
+        if not isinstance(raw_item, dict):
+            continue
+        sev = str(raw_item.get("severity", "medium")).lower().strip()
+        if sev not in SEV_RANK:
+            sev = "medium"
+        try:
+            line_num = int(raw_item.get("line", 0) or 0)
+        except (TypeError, ValueError):
+            line_num = 0
+        findings.append(
+            {
+                "source": "llm",
+                "severity": sev,
+                "file": str(raw_item.get("file", "")),
+                "line": line_num,
+                "title": str(raw_item.get("title", "Defect")).strip(),
+                "explanation": str(raw_item.get("explanation", "")).strip(),
+                "fix": str(raw_item.get("fix", "")).strip(),
+            }
+        )
+    return summary, findings
+
+
+def _format_markdown(
+    *,
+    label: str,
+    model: str,
+    summary: str,
+    findings: List[Dict[str, Any]],
+    warnings: List[str],
+) -> str:
+    lines = [f"## Local Bugbot Review (`{label}` · `{model}`)", ""]
+    if summary:
+        lines.extend([summary, ""])
+    if warnings:
+        for w in warnings:
+            lines.append(f"> Note: {w}")
+        lines.append("")
+    if not findings:
+        lines.append("No high-signal bugs or security issues found.")
+        return "\n".join(lines)
+
+    lines.append(f"Found **{len(findings)}** issue(s):")
+    lines.append("")
+    for idx, f in enumerate(findings, 1):
+        loc = f"`{f['file']}:{f['line']}`" if f.get("line") else f"`{f.get('file') or 'unknown'}`"
+        lines.append(f"### {idx}. [{f['severity'].upper()}] {f['title']} ({loc}, `{f['source']}`)")
+        if f.get("explanation"):
+            lines.append(f"{f['explanation']}")
+        if f.get("fix"):
+            lines.append(f"- **Suggested fix:** {f['fix']}")
+        lines.append("")
+    return "\n".join(lines).rstrip()
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="local-bugbot",
+        description="Local open-source diff reviewer combining Semgrep and a local OpenAI-compatible LLM.",
+    )
+    parser.add_argument("--repo", default=".", help="Path to git repository (default: current directory).")
+    src_grp = parser.add_mutually_exclusive_group()
+    src_grp.add_argument("--base", help="Base git ref to diff against HEAD (e.g., origin/main or HEAD~1).")
+    src_grp.add_argument("--staged", action="store_true", help="Review staged git changes only.")
+    src_grp.add_argument("--pr", type=int, help="GitHub PR number to review via `gh pr diff`.")
+
+    parser.add_argument(
+        "--endpoint",
+        default=os.environ.get("LOCAL_BUGBOT_ENDPOINT", DEFAULT_ENDPOINT),
+        help=f"OpenAI-compatible base URL (default: {DEFAULT_ENDPOINT}).",
+    )
+    parser.add_argument(
+        "--model",
+        default=os.environ.get("LOCAL_BUGBOT_MODEL", DEFAULT_MODEL),
+        help=f"Model ID on local endpoint (default: {DEFAULT_MODEL}).",
+    )
+    parser.add_argument(
+        "--api-key",
+        default=os.environ.get("LOCAL_BUGBOT_API_KEY", "local"),
+        help="Bearer token for OpenAI-compatible endpoint (default: 'local').",
+    )
+    parser.add_argument("--max-diff-chars", type=int, default=48000, help="Truncate diff after N chars (default: 48000).")
+    parser.add_argument("--timeout", type=float, default=180.0, help="LLM HTTP timeout in seconds (default: 180).")
+    parser.add_argument("--skip-semgrep", action="store_true", help="Skip deterministic Semgrep pass.")
+    parser.add_argument("--skip-llm", action="store_true", help="Run deterministic Semgrep pass only.")
+    parser.add_argument(
+        "--fail-on",
+        choices=("none", "high", "medium", "low"),
+        default="medium",
+        help="Exit non-zero if findings meet or exceed this severity (default: medium).",
+    )
+    parser.add_argument("--json", action="store_true", help="Output structured JSON.")
+    parser.add_argument("--post", action="store_true", help="Post review summary comment to --pr via `gh pr comment`.")
+    parser.add_argument("--dry-run", action="store_true", help="Inspect diff and config without calling LLM or GitHub.")
+    args = parser.parse_args(argv)
+
+    if args.post and args.pr is None:
+        parser.error("--post requires --pr <number>")
+
+    parsed_url = urllib.parse.urlparse(args.endpoint)
+    if parsed_url.scheme not in {"http", "https"} or not parsed_url.netloc:
+        print(f"error: --endpoint must be an http:// or https:// URL, got: {args.endpoint!r}", file=sys.stderr)
+        return 2
+
+    repo_path = Path(args.repo).resolve()
+    try:
+        label, diff_text, changed_files = _collect_diff(repo_path, args)
+    except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+    if not diff_text.strip():
+        empty_report = {
+            "label": label,
+            "model": args.model,
+            "summary": "No diff changes to review.",
+            "warnings": [],
+            "findings": [],
+        }
+        if args.json:
+            print(json.dumps(empty_report, indent=2))
+        else:
+            print(f"local-bugbot: no changes found in {label}.")
+        return 0
+
+    warnings: List[str] = []
+    semgrep_findings: List[Dict[str, Any]] = []
+    if not args.skip_semgrep:
+        semgrep_findings, sg_warn = _run_semgrep(repo_path, changed_files)
+        if sg_warn:
+            warnings.append(sg_warn)
+
+    if args.dry_run:
+        preview = {
+            "dry_run": True,
+            "label": label,
+            "endpoint": args.endpoint,
+            "model": args.model,
+            "diff_chars": len(diff_text),
+            "changed_files": changed_files,
+            "semgrep_findings": semgrep_findings,
+            "warnings": warnings,
+        }
+        print(json.dumps(preview, indent=2))
+        return 0
+
+    summary = ""
+    llm_findings: List[Dict[str, Any]] = []
+    if not args.skip_llm:
+        try:
+            summary, llm_findings = _run_llm_review(
+                endpoint=args.endpoint,
+                model=args.model,
+                api_key=args.api_key,
+                label=label,
+                diff_text=diff_text,
+                semgrep_findings=semgrep_findings,
+                max_diff_chars=args.max_diff_chars,
+                timeout=args.timeout,
+            )
+        except (urllib.error.URLError, urllib.error.HTTPError, json.JSONDecodeError, ValueError, RuntimeError) as exc:
+            print(f"error: LLM review failed: {exc}", file=sys.stderr)
+            return 2
+
+    all_findings = semgrep_findings + llm_findings
+    all_findings.sort(key=lambda x: (-SEV_RANK.get(str(x.get("severity", "low")), 1), str(x.get("file", ""))))
+
+    markdown = _format_markdown(
+        label=label,
+        model=args.model,
+        summary=summary,
+        findings=all_findings,
+        warnings=warnings,
+    )
+
+    if args.post and args.pr is not None:
+        post_res = _run(["gh", "pr", "comment", str(args.pr), "--body-file", "-"], cwd=repo_path, timeout=30, stdin_text=markdown)
+        if post_res.returncode != 0:
+            print(f"error: failed to post comment to PR #{args.pr}: {post_res.stderr.strip()}", file=sys.stderr)
+            return 2
+
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "label": label,
+                    "model": args.model,
+                    "summary": summary,
+                    "warnings": warnings,
+                    "findings": all_findings,
+                },
+                indent=2,
+            )
+        )
+    else:
+        print(markdown)
+
+    threshold = FAIL_THRESHOLDS[args.fail_on]
+    if any(SEV_RANK.get(str(f.get("severity", "low")), 1) >= threshold for f in all_findings):
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
