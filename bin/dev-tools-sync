@@ -7,6 +7,7 @@ import argparse
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import urllib.error
@@ -17,6 +18,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 DEFAULT_MANIFEST = Path.home() / ".config" / "dev-tools" / "manifest.json"
 DEFAULT_CACHE_DIR = Path.home() / ".cache" / "dev-tools-sync"
+AGY_RELEASES_URL = "https://antigravity.google/api/releases.json"
 SEMVER_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)$")
 UV_TOOL_LINE_RE = re.compile(r"^([A-Za-z0-9._-]+)\s+v?(\S+)$")
 
@@ -418,6 +420,48 @@ def _check_npm_global(env: Dict[str, str]) -> List[Dict[str, Any]]:
     return items
 
 
+def _check_agy(env: Dict[str, str]) -> List[Dict[str, Any]]:
+    agy_bin = shutil.which("agy", path=env.get("PATH", ""))
+    if not agy_bin:
+        return []
+    item: Dict[str, Any] = {
+        "name": "agy",
+        "source": "agy",
+        "current": "-",
+        "latest": "-",
+        "status": "up-to-date",
+        "meta": {},
+    }
+    try:
+        ver_res = _run([agy_bin, "--version"], timeout=10, env=env)
+        if ver_res.returncode != 0:
+            item["status"] = "error"
+            item["meta"]["error"] = ver_res.stderr.strip() or f"exit {ver_res.returncode}"
+            return [item]
+        m = re.search(r"(\d+\.\d+\.\d+)", ver_res.stdout)
+        if not m:
+            item["status"] = "error"
+            item["meta"]["error"] = f"unable to parse agy version: {ver_res.stdout.strip()!r}"
+            return [item]
+        current = m.group(1)
+        item["current"] = current
+
+        req = urllib.request.Request(AGY_RELEASES_URL, headers={"User-Agent": "dev-tools-sync/1.0"})
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        latest = str(((data.get("latest") or {}).get("cli") or {}).get("version") or "").strip()
+        if not latest:
+            item["status"] = "error"
+            item["meta"]["error"] = "empty cli version in releases.json"
+        else:
+            item["latest"] = latest
+            item["status"] = _compare_versions(current, latest)
+    except (OSError, subprocess.SubprocessError, urllib.error.URLError, json.JSONDecodeError, TimeoutError) as exc:
+        item["status"] = "error"
+        item["meta"]["error"] = str(exc)
+    return [item]
+
+
 def _check_brew(env: Dict[str, str]) -> List[Dict[str, Any]]:
     items: List[Dict[str, Any]] = []
     try:
@@ -501,6 +545,9 @@ def _run_check(manifest: Dict[str, Any], include_brew: bool, env: Dict[str, str]
 
     if manifest.get("check_npm_global", True):
         items.extend(_check_npm_global(env))
+
+    if manifest.get("check_agy", True):
+        items.extend(_check_agy(env))
 
     if include_brew or manifest.get("check_brew", False):
         items.extend(_check_brew(env))
@@ -655,6 +702,18 @@ def _run_apply(
                 failures += 1
             else:
                 print(f"[ok] {name}: updated to {it['latest']}")
+
+        elif source == "agy":
+            if status == "major-behind" and not allow_major:
+                print(f"[skip] {name}: {it['current']} -> {it['latest']} is a major upgrade (re-run with --allow-major)")
+                continue
+            print("[agy] running `agy update`...")
+            res = _run(["agy", "update"], timeout=180, env=env)
+            if res.returncode != 0:
+                print(f"[fail] {name}: {res.stderr.strip()}", file=sys.stderr)
+                failures += 1
+            else:
+                print("[ok] agy: updated")
 
         elif source == "brew":
             if not include_brew:
