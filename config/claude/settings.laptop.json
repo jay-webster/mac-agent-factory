@@ -2,5 +2,32 @@
   "theme": "dark",
   "env": {
     "ENABLE_CODE_SECURITY_REVIEW": "0"
+  },
+  "permissions": {
+    "deny": [
+      "Read(.env)",
+      "Read(.env.local)",
+      "Read(.env.production)",
+      "Read(.env.development)",
+      "Read(**/.env)",
+      "Read(**/.env.local)",
+      "Read(~/.config/secrets/**)",
+      "Read(~/.config/openrouter/api_key)",
+      "Read(~/.ssh/id_ed25519)",
+      "Read(~/.ssh/id_rsa)"
+    ]
+  },
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash|Read|Edit|Write|MultiEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "$HOME/.local/bin/claude-guardrail-hook"
+          }
+        ]
+      }
+    ]
   }
 }

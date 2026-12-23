@@ -20,6 +20,9 @@ A reproducible, secret-free template for standing up a **hybrid MacBook + Apple 
 - **Local Reasoning & Coding (`pi` + LM Studio + Ollama):** Configured in [`config/pi/models.json`](config/pi/models.json) with `qwen/qwen4-35b-a3b` (MLX 4-bit, 65k context), `qwen3.8-27b`, and `gemma-4-31b-it-qat` on port `1234`, plus Ollama fallbacks on `11434`, kept warm by [`bin/lms-keepwarm.sh`](bin/lms-keepwarm.sh) and `com.agentfactory.lms-server`.
 - **Fast Structured Decisions (`jev-decide`):** Zero-dependency Python 3.9+ CLI ([`bin/jev-decide`](bin/jev-decide)) for TypeSafe `typesafe/jev-1.16` via OpenRouter's `/api/v1/decisions` API (`noul`, `choice`, `score`), reading `~/.config/openrouter/api_key` cleanly in non-interactive SSH shells and background workers.
 - **Security Scanning & Defensive Skills:** `semgrep` (`uv tool`, Python 3.12) plus lazy-loaded skills for [`differential-review`](https://github.com/trailofbits/skills), [`supply-chain-risk-auditor`](https://github.com/trailofbits/skills), and [`insecure-defaults`](skills/insecure-defaults/SKILL.md).
+- **Deterministic Agent Guardrails ([`bin/claude-guardrail-hook`](bin/claude-guardrail-hook) + Claude `permissions.deny`):** Fail-closed `PreToolUse` hook and read-deny rules protecting `.env*`, `~/.config/secrets/**`, `~/.config/openrouter/api_key`, and private SSH keys (`id_ed25519`, `id_rsa`), while blocking destructive shell/git commands (`rm -rf /`, `git push --force`, `git reset --hard`, `curl | sh`).
+- **Read-Only Skill & Hook Auditor ([`bin/audit-agent-skills`](bin/audit-agent-skills)):** Audits installed skills, rules, hooks, and MCP configs read-only for hidden Unicode/Trojan Source chars, prompt injections, piped shell execution, credential harvesting, and embedded secrets.
+- **Engineering & Debugging Rules ([`config/rules/`](config/rules/)):** Global [`engineering-hygiene.md`](config/rules/engineering-hygiene.md) and [`karpathy-guidelines.md`](config/rules/karpathy-guidelines.md) (Decision Ladder, Root-Cause Iron Law, Bug-to-Test First, and Three-Strike anti-thrashing rule).
 - **Local PR & Diff Reviewer ([`bin/local-bugbot`](bin/local-bugbot)):** Zero-dependency open-source bug reviewer combining deterministic `semgrep` scans with `qwen/qwen4-35b-a3b` on LM Studio (`:1234`)—reviews local branches (`--base main`), staged changes (`--staged`), or GitHub PRs (`--pr <num> --post`) at `$0` cost.
 - **Dynamic Context & Code Graph (Optional `--with-agentalloy`):** Native Apple Silicon Metal setup for [AgentAlloy](https://github.com/nrmeyers/agentalloy) v11 (`:48950–48953`) with macOS open-file limits raised (`ulimit -n 10240`, `SoftResourceLimits.NumberOfFiles = 10240`).
 - **Drift Detection (`dev-tools-sync`):** Checks git tool clones, tag-pinned `uv` git tools, PyPI `uv` tools, and global `npm` packages with opt-in upgrades (`--apply` / `--allow-major`) and a zero-latency cached shell login notice.
@@ -128,6 +131,8 @@ curl -fsS http://127.0.0.1:48950/health   # if --with-agentalloy was run
 # Verify CLI tooling, security scanner, local reviewer, and remote Jev wrapper
 dev-tools-sync --check
 semgrep --version
+audit-agent-skills
+echo '{"tool_name":"Bash","tool_input":{"command":"git status"}}' | claude-guardrail-hook
 local-bugbot --base main --dry-run
 ssh agent-host 'jev-decide --state "test" --noul "ok=Is this a test?" --dry-run'
 

@@ -111,7 +111,7 @@ fi
 
 # 3. Global scripts in ~/.local/bin
 echo "==> Installing CLI scripts into ~/.local/bin"
-for script in dev-tools-sync jev-decide local-bugbot; do
+for script in dev-tools-sync jev-decide local-bugbot claude-guardrail-hook audit-agent-skills; do
   run cp "$SCRIPT_DIR/bin/$script" "$HOME/.local/bin/$script"
   run chmod 755 "$HOME/.local/bin/$script"
 done
@@ -160,7 +160,9 @@ fi
 
 # 8. Rules & harness configs
 echo "==> Installing engineering rules and harness configs"
-run cp "$SCRIPT_DIR/config/rules/engineering-hygiene.md" "$HOME/.gemini/config/rules/engineering-hygiene.md"
+for rule in "$SCRIPT_DIR"/config/rules/*.md; do
+  run cp "$rule" "$HOME/.gemini/config/rules/"
+done
 copy_config "$SCRIPT_DIR/config/claude/settings.$ROLE.json" "$HOME/.claude/settings.json"
 
 if [[ "$ROLE" == "host" ]]; then

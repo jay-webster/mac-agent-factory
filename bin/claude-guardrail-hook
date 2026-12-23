@@ -1,0 +1,240 @@
+#!/usr/bin/env python3
+"""Fail-closed Claude Code PreToolUse hook blocking secret reads and destructive shell commands."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shlex
+import sys
+from pathlib import Path
+
+HOME = Path.home().resolve()
+
+PROTECTED_ENV_EXCEPTIONS = (".example", ".sample", ".template")
+
+SENSITIVE_COMMAND_PATHS = (
+    "~/.config/secrets",
+    "~/.config/openrouter/api_key",
+    f"{HOME}/.config/secrets",
+    f"{HOME}/.config/openrouter/api_key",
+    "$HOME/.config/secrets",
+    "$HOME/.config/openrouter/api_key",
+    "${HOME}/.config/secrets",
+    "${HOME}/.config/openrouter/api_key",
+)
+
+SENSITIVE_SSH_KEYS = (
+    "~/.ssh/id_ed25519",
+    "~/.ssh/id_rsa",
+    f"{HOME}/.ssh/id_ed25519",
+    f"{HOME}/.ssh/id_rsa",
+    "$HOME/.ssh/id_ed25519",
+    "$HOME/.ssh/id_rsa",
+)
+
+CATASTROPHIC_RM_TARGETS = {"/", "/*", "~", "~/*", "$HOME", "${HOME}", ".", "./", "..", "../", "*"}
+
+
+def _is_protected_env_name(name: str) -> bool:
+    lower = name.lower()
+    if lower != ".env" and not lower.startswith(".env."):
+        return False
+    return not lower.endswith(PROTECTED_ENV_EXCEPTIONS)
+
+
+def _check_file_path(raw_path: str) -> str | None:
+    if not raw_path:
+        return None
+    expanded = os.path.expanduser(raw_path)
+    p = Path(expanded)
+    name = p.name
+    lower_name = name.lower()
+
+    if _is_protected_env_name(name):
+        return f"Blocked by guardrail hook: access to {raw_path!r} (.env secrets) is prohibited."
+
+    if lower_name.endswith((".pem", ".p12", ".key")):
+        return f"Blocked by guardrail hook: access to key/certificate file {raw_path!r} is prohibited."
+
+    if ("service-account" in lower_name or "credentials" in lower_name) and lower_name.endswith(".json"):
+        if "example" not in lower_name and "sample" not in lower_name and "template" not in lower_name:
+            return f"Blocked by guardrail hook: access to credential file {raw_path!r} is prohibited."
+
+    candidates = [p]
+    try:
+        candidates.append(p.resolve())
+    except OSError:
+        pass
+
+    secrets_dir = HOME / ".config" / "secrets"
+    openrouter_key = HOME / ".config" / "openrouter" / "api_key"
+    ssh_dir = HOME / ".ssh"
+
+    for cand in candidates:
+        if cand == secrets_dir or secrets_dir in cand.parents:
+            return f"Blocked by guardrail hook: access to {raw_path!r} (~/.config/secrets) is prohibited."
+        if cand == openrouter_key:
+            return f"Blocked by guardrail hook: access to {raw_path!r} API key file is prohibited."
+        if cand.parent == ssh_dir and lower_name.startswith("id_") and not lower_name.endswith(".pub"):
+            return f"Blocked by guardrail hook: access to private SSH key {raw_path!r} is prohibited."
+
+    return None
+
+
+def _tokens_for_segment(segment: str) -> list[str]:
+    try:
+        return shlex.split(segment)
+    except ValueError:
+        return segment.split()
+
+
+def _check_rm_segment(tokens: list[str]) -> str | None:
+    if not tokens:
+        return None
+    cmd = os.path.basename(tokens[0])
+    if cmd != "rm":
+        return None
+    recursive = False
+    force = False
+    targets: list[str] = []
+    after_double_dash = False
+    for tok in tokens[1:]:
+        if tok == "--" and not after_double_dash:
+            after_double_dash = True
+            continue
+        if not after_double_dash and tok.startswith("--"):
+            if tok == "--recursive":
+                recursive = True
+            elif tok == "--force":
+                force = True
+            continue
+        if not after_double_dash and tok.startswith("-") and len(tok) > 1:
+            flags = tok[1:].lower()
+            if "r" in flags:
+                recursive = True
+            if "f" in flags:
+                force = True
+            continue
+        targets.append(tok)
+    if recursive and force:
+        for tgt in targets:
+            cleaned = tgt.strip().strip("\"'")
+            if cleaned in CATASTROPHIC_RM_TARGETS or cleaned == str(HOME):
+                return f"Blocked by guardrail hook: destructive rm -rf targeting {tgt!r} is prohibited."
+    return None
+
+
+def _check_git_segment(tokens: list[str]) -> str | None:
+    if len(tokens) < 2 or os.path.basename(tokens[0]) != "git":
+        return None
+    i = 1
+    while i < len(tokens) and tokens[i].startswith("-"):
+        if tokens[i] in ("-C", "-c", "--git-dir", "--work-tree"):
+            i += 2
+        else:
+            i += 1
+    if i >= len(tokens):
+        return None
+    sub = tokens[i]
+    rest = tokens[i + 1 :]
+    if sub == "push":
+        has_force = any(t == "--force" or t == "-f" for t in rest)
+        if has_force:
+            return "Blocked by guardrail hook: force-pushing (`git push -f/--force`) is prohibited (use --force-with-lease if intentional)."
+    elif sub == "reset":
+        if "--hard" in rest:
+            return "Blocked by guardrail hook: `git reset --hard` is prohibited."
+    elif sub == "clean":
+        short_flags = "".join(t[1:] for t in rest if t.startswith("-") and not t.startswith("--"))
+        has_force = "--force" in rest or "f" in short_flags
+        has_dir_or_x = "d" in short_flags or "x" in short_flags or "X" in short_flags
+        if has_force and has_dir_or_x:
+            return "Blocked by guardrail hook: `git clean -fd/-fx` is prohibited."
+    return None
+
+
+def _check_bash_command(command: str) -> str | None:
+    if not command.strip():
+        return None
+
+    if re.search(r"(?i)\b(?:curl|wget)\b[^\n|;&]*\|\s*(?:env\s+)?(?:sh|bash|zsh)\b", command):
+        return "Blocked by guardrail hook: piping curl/wget directly to a shell is prohibited."
+
+    if re.search(r"(?i)\b(?:mkfs(?:\.[a-z0-9]+)?\b|dd\b[^\n;&|]*\bof=/dev/)", command):
+        return "Blocked by guardrail hook: raw disk/device write commands are prohibited."
+
+    for prefix in SENSITIVE_COMMAND_PATHS:
+        if prefix in command:
+            return f"Blocked by guardrail hook: shell access to protected secret path ({prefix}) is prohibited."
+
+    for ssh_prefix in SENSITIVE_SSH_KEYS:
+        for m in re.finditer(re.escape(ssh_prefix) + r"([^\s\"';&|]*)", command):
+            suffix = m.group(1)
+            if suffix == "" or (not suffix.endswith(".pub")):
+                return f"Blocked by guardrail hook: shell access to private SSH key ({ssh_prefix}) is prohibited."
+
+    if re.search(r"(?i)\b(?:cat|head|tail|less|more|sed|awk|grep|rg|base64|pbcopy|curl)\b", command):
+        for tok in _tokens_for_segment(command):
+            cleaned = tok.strip("\"'")
+            base = os.path.basename(cleaned.rstrip("/"))
+            if _is_protected_env_name(base):
+                return f"Blocked by guardrail hook: reading .env secrets ({cleaned}) via shell is prohibited."
+
+    for seg in re.split(r"\s*(?:&&|\|\||;|\|)\s*", command):
+        tokens = _tokens_for_segment(seg)
+        if not tokens:
+            continue
+        rm_err = _check_rm_segment(tokens)
+        if rm_err:
+            return rm_err
+        git_err = _check_git_segment(tokens)
+        if git_err:
+            return git_err
+
+    return None
+
+
+def main() -> int:
+    try:
+        raw = sys.stdin.read()
+        if not raw.strip():
+            print("Blocked by guardrail hook: empty hook payload on stdin.", file=sys.stderr)
+            return 2
+        payload = json.loads(raw)
+        if not isinstance(payload, dict):
+            print("Blocked by guardrail hook: hook payload must be a JSON object.", file=sys.stderr)
+            return 2
+        tool_name = str(payload.get("tool_name") or "")
+        tool_input = payload.get("tool_input")
+        if tool_input is None:
+            tool_input = {}
+        if not isinstance(tool_input, dict):
+            print("Blocked by guardrail hook: tool_input must be a JSON object.", file=sys.stderr)
+            return 2
+
+        if tool_name in ("Read", "Edit", "Write", "MultiEdit", "Grep", "Glob"):
+            for key in ("file_path", "path"):
+                val = tool_input.get(key)
+                if isinstance(val, str):
+                    reason = _check_file_path(val)
+                    if reason:
+                        print(reason, file=sys.stderr)
+                        return 2
+        elif tool_name == "Bash":
+            cmd = tool_input.get("command")
+            if isinstance(cmd, str):
+                reason = _check_bash_command(cmd)
+                if reason:
+                    print(reason, file=sys.stderr)
+                    return 2
+
+        return 0
+    except Exception as exc:  # noqa: BLE001 — fail closed on malformed or unexpected input
+        print(f"Blocked by guardrail hook (fail-closed): {exc}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
