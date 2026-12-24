@@ -22,8 +22,8 @@ A reproducible, secret-free template for standing up a **hybrid MacBook + Apple 
 - **Security Scanning & Defensive Skills:** `semgrep` (`uv tool`, Python 3.12) plus lazy-loaded skills for [`differential-review`](https://github.com/trailofbits/skills), [`supply-chain-risk-auditor`](https://github.com/trailofbits/skills), and [`insecure-defaults`](skills/insecure-defaults/SKILL.md).
 - **Deterministic Agent Guardrails ([`bin/claude-guardrail-hook`](bin/claude-guardrail-hook) + Claude `permissions.deny`):** Fail-closed `PreToolUse` hook and read-deny rules protecting `.env*`, `~/.config/secrets/**`, `~/.config/openrouter/api_key`, and private SSH keys (`id_ed25519`, `id_rsa`), while blocking destructive shell/git commands (`rm -rf /`, `git push --force`, `git reset --hard`, `curl | sh`).
 - **Read-Only Skill & Hook Auditor ([`bin/audit-agent-skills`](bin/audit-agent-skills)):** Audits installed skills, rules, hooks, and MCP configs read-only for hidden Unicode/Trojan Source chars, prompt injections, piped shell execution, credential harvesting, and embedded secrets.
-- **Engineering & Debugging Rules ([`config/rules/`](config/rules/)) + Diff Simplifier ([`skills/simplify/SKILL.md`](skills/simplify/SKILL.md)):** Global [`engineering-hygiene.md`](config/rules/engineering-hygiene.md) (including the automated **Tests → Simplify → `local-bugbot`** pre-PR order), [`karpathy-guidelines.md`](config/rules/karpathy-guidelines.md) (Decision Ladder, Root-Cause Iron Law, Bug-to-Test First, Three-Strike anti-thrashing rule), and the diff-scoped `simplify` skill wired for Gemini/Antigravity alongside Claude Code's native `/simplify`.
-- **Local PR & Diff Reviewer ([`bin/local-bugbot`](bin/local-bugbot)):** Zero-dependency open-source bug reviewer combining deterministic `semgrep` scans with `qwen/qwen4-35b-a3b` on LM Studio (`:1234`)—reviews local branches (`--base main`), staged changes (`--staged`), or GitHub PRs (`--pr <num> --post`) at `$0` cost.
+- **Engineering & Debugging Rules ([`config/rules/`](config/rules/)) + Diff Simplifier & Adversarial QA ([`skills/simplify/SKILL.md`](skills/simplify/SKILL.md), [`skills/adversarial-test-audit/SKILL.md`](skills/adversarial-test-audit/SKILL.md)):** Global [`engineering-hygiene.md`](config/rules/engineering-hygiene.md) (including the automated **Tests → Simplify → `local-bugbot`** pre-PR order and selective post-green `adversarial-test-audit` check), [`karpathy-guidelines.md`](config/rules/karpathy-guidelines.md) (Decision Ladder, Root-Cause Iron Law, Bug-to-Test First, Three-Strike anti-thrashing rule), the diff-scoped `simplify` skill wired for Gemini/Antigravity alongside Claude Code's native `/simplify`, and the fresh-context `adversarial-test-audit` skill wired for Gemini/Antigravity and Claude Code.
+- **Local PR & Diff Reviewer ([`bin/local-bugbot`](bin/local-bugbot)):** Zero-dependency open-source bug reviewer combining deterministic `semgrep` scans with `qwen/qwen4-35b-a3b` on LM Studio (`:1234`)—reviews local branches (`--base main`), staged changes (`--staged`), GitHub PRs (`--pr <num> --post`), or fresh-context test adequacy (`--check-tests` / `--tests-only`) at `$0` cost.
 - **Dynamic Context & Code Graph (Optional `--with-agentalloy`):** Native Apple Silicon Metal setup for [AgentAlloy](https://github.com/nrmeyers/agentalloy) v11 (`:48950–48953`) with macOS open-file limits raised (`ulimit -n 10240`, `SoftResourceLimits.NumberOfFiles = 10240`).
 - **Drift Detection (`dev-tools-sync`):** Checks git tool clones, tag-pinned `uv` git tools, PyPI `uv` tools, and global `npm` packages with opt-in upgrades (`--apply` / `--allow-major`) and a zero-latency cached shell login notice.
 
@@ -136,9 +136,11 @@ echo '{"tool_name":"Bash","tool_input":{"command":"git status"}}' | claude-guard
 local-bugbot --base main --dry-run
 ssh agent-host 'jev-decide --state "test" --noul "ok=Is this a test?" --dry-run'
 
-# Run local-bugbot against staged changes, a branch diff, or post to a GitHub PR
+# Run local-bugbot against staged changes, a branch diff, adversarial test adequacy, or post to a GitHub PR
 local-bugbot --staged
 local-bugbot --base main
+local-bugbot --base main --check-tests
+local-bugbot --base main --tests-only
 local-bugbot --pr 12 --post
 ```
 

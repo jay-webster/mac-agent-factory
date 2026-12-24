@@ -177,7 +177,7 @@ fi
 
 # 9. Skills & Gemini/Claude symlinks
 echo "==> Wiring skills into Gemini and Claude Code"
-for skill in jev-decisions insecure-defaults simplify; do
+for skill in jev-decisions insecure-defaults simplify adversarial-test-audit; do
   run mkdir -p "$HOME/.agents/skills/$skill"
   if [[ "$DRY_RUN" -eq 1 ]]; then
     echo "[dry-run] rsync -a $SCRIPT_DIR/skills/$skill/ $HOME/.agents/skills/$skill/"
@@ -189,7 +189,7 @@ run ln -sfn "$TOB_DIR/plugins/insecure-defaults/references" "$HOME/.agents/skill
 run ln -sfn "$TOB_DIR/plugins/differential-review/skills/differential-review" "$HOME/.agents/skills/differential-review"
 run ln -sfn "$TOB_DIR/plugins/supply-chain-risk-auditor/skills/supply-chain-risk-auditor" "$HOME/.agents/skills/supply-chain-risk-auditor"
 
-for skill in jev-decisions insecure-defaults differential-review supply-chain-risk-auditor; do
+for skill in jev-decisions insecure-defaults differential-review supply-chain-risk-auditor adversarial-test-audit; do
   run ln -sfn "$HOME/.agents/skills/$skill" "$HOME/.gemini/config/skills/$skill"
   run ln -sfn "$HOME/.agents/skills/$skill" "$HOME/.claude/skills/$skill"
 done

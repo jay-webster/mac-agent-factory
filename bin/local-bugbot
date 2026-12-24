@@ -18,6 +18,8 @@ from typing import Any, Dict, List, Optional, Tuple
 
 DEFAULT_ENDPOINT = "http://127.0.0.1:1234/v1"
 DEFAULT_MODEL = "qwen/qwen4-35b-a3b"
+DEFAULT_REASONING_EFFORT = "none"
+DEFAULT_MAX_TOKENS = 4096
 SEV_RANK = {"high": 3, "medium": 2, "low": 1}
 FAIL_THRESHOLDS = {"none": 99, "high": 3, "medium": 2, "low": 1}
 
@@ -45,6 +47,41 @@ Respond ONLY with a valid JSON object matching this exact schema (no prose befor
 }
 If there are no bugs or security defects, return {"summary": "No defects found.", "findings": []}.
 """
+
+TEST_AUDIT_SYSTEM_PROMPT = """You are a fresh-context adversarial QA auditor reviewing code changes AFTER all automated tests pass.
+Assume every existing test passes. Ask: "What could still go wrong for a real user if every one of these tests passed?"
+
+Focus ONLY on four high-signal failure classes:
+1. Test-scope contraction: narrow tests or assertions added for a bugfix that only validate the patch's exact sample input while leaving broader cases broken.
+2. Cross-surface / split-brain drift: another page, view, caller, or sibling module handles the same domain rule differently (e.g., categorized properly in one place, falling into "Other"/wrong branch elsewhere).
+3. Boundary, alias, null, and malformed user inputs that existing tests never exercise.
+4. Mocked-away reality: tests mocking internal helpers or fixtures in ways that mask real integration mismatches.
+
+Strict anti-noise rules:
+- Report at most 5 findings.
+- Every finding MUST include a concrete, repo-grounded "reproducer" describing a specific input or user scenario AND why current tests still pass.
+- Do NOT report speculative infrastructure what-ifs ("disk full", "network down", "OOM"), style preferences, or abstract possibilities without concrete code evidence.
+
+Respond ONLY with a valid JSON object matching this exact schema (no prose before or after):
+{
+  "summary": "1-2 sentence test adequacy assessment",
+  "findings": [
+    {
+      "severity": "high|medium|low",
+      "file": "path/to/file.py",
+      "line": 42,
+      "title": "Short test-gap title",
+      "reproducer": "Concrete user input or scenario that passes current tests but fails in practice",
+      "explanation": "Why the tests miss this and how user behavior breaks",
+      "fix": "Specific regression test and/or code fix to close the gap"
+    }
+  ]
+}
+If every user scenario looks adequately covered, return {"summary": "No concrete test gaps found.", "findings": []}.
+"""
+
+TEST_PATH_PARTS = {"test", "tests", "__tests__", "spec", "specs"}
+SKIP_SYMBOL_NAMES = {"main", "init", "setup", "teardown", "helper", "run", "test", "Config", "Error"}
 
 
 def _run(
@@ -188,6 +225,230 @@ def _extract_json_object(raw: str) -> Dict[str, Any]:
     return parsed
 
 
+def _is_test_path(rel_path: str) -> bool:
+    p = Path(rel_path)
+    if any(part.lower() in TEST_PATH_PARTS for part in p.parts[:-1]):
+        return True
+    name = p.name.lower()
+    return (
+        name.startswith("test_")
+        or "_test." in name
+        or ".test." in name
+        or ".spec." in name
+    )
+
+
+def _extract_changed_symbols(diff_text: str) -> List[str]:
+    sym_re = re.compile(r"^\+(?!\+\+)\s*(?:async\s+)?(?:def|class|function)\s+([A-Za-z_][A-Za-z0-9_]*)\b|^\+(?!\+\+)\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_][A-Za-z0-9_]*)\s*=")
+    seen: List[str] = []
+    for line in diff_text.splitlines():
+        m = sym_re.match(line)
+        if not m:
+            continue
+        name = m.group(1) or m.group(2) or ""
+        if len(name) < 4 or name in SKIP_SYMBOL_NAMES or name.startswith("test_") or name in seen:
+            continue
+        seen.append(name)
+        if len(seen) >= 12:
+            break
+    return seen
+
+
+def _find_candidate_test_files(repo: Path, changed_files: List[str]) -> List[str]:
+    found: List[str] = []
+    seen = set()
+
+    def _add(rel: str) -> None:
+        if rel not in seen and (repo / rel).is_file():
+            seen.add(rel)
+            found.append(rel)
+
+    for rel in changed_files:
+        if _is_test_path(rel):
+            _add(rel)
+            continue
+        p = Path(rel)
+        stem = p.stem
+        for candidate in (
+            p.parent / f"test_{stem}{p.suffix}",
+            Path("tests") / f"test_{stem}{p.suffix}",
+            p.parent / f"{stem}.test{p.suffix}",
+            p.parent / f"{stem}.spec{p.suffix}",
+            Path("tests") / f"{stem}_test{p.suffix}",
+        ):
+            _add(candidate.as_posix())
+        if len(found) < 8:
+            for pattern in (f"**/test_{stem}.*", f"**/{stem}_test.*", f"**/{stem}.test.*", f"**/{stem}.spec.*"):
+                for match in sorted(repo.glob(pattern)):
+                    if ".git" in match.parts:
+                        continue
+                    _add(match.relative_to(repo).as_posix())
+                    if len(found) >= 8:
+                        break
+    return found
+
+
+def _collect_test_context(
+    repo: Path,
+    changed_files: List[str],
+    diff_text: str,
+    max_chars: int,
+) -> Tuple[List[str], str]:
+    """Gather changed/sibling test files and cross-surface sibling callers up to max_chars."""
+    if max_chars <= 0:
+        return [], ""
+
+    sections: List[str] = []
+    included_files: List[str] = []
+    used = 0
+    changed_set = set(changed_files)
+
+    def _append_section(rel: str, header: str, body: str) -> bool:
+        nonlocal used
+        chunk = f"### {header}\n```\n{body.rstrip()}\n```"
+        if sections and used + len(chunk) + 2 > max_chars:
+            remaining = max_chars - used - len(f"### {header}\n```\n\n```\n[... truncated ...]") - 8
+            if remaining < 200:
+                return False
+            chunk = f"### {header}\n```\n{body[:remaining].rstrip()}\n[... truncated ...]\n```"
+        elif not sections and len(chunk) > max_chars:
+            keep = max(200, max_chars - len(f"### {header}\n```\n\n```\n[... truncated ...]"))
+            chunk = f"### {header}\n```\n{body[:keep].rstrip()}\n[... truncated ...]\n```"
+        sections.append(chunk)
+        used += len(chunk) + 2
+        if rel not in included_files:
+            included_files.append(rel)
+        return used < max_chars
+
+    for rel in _find_candidate_test_files(repo, changed_files):
+        try:
+            text = (repo / rel).read_text(errors="ignore")
+        except OSError:
+            continue
+        if not _append_section(rel, f"Test file: {rel}", text[: min(len(text), 6000)]):
+            break
+
+    symbols = _extract_changed_symbols(diff_text)
+    if symbols and used < max_chars:
+        sibling_hits: Dict[str, List[str]] = {}
+        for sym in symbols:
+            res = _run(["git", "grep", "-n", "-C", "2", "--fixed-strings", sym], cwd=repo, timeout=10)
+            if res.returncode not in (0, 1):
+                continue
+            for line in res.stdout.splitlines():
+                if line == "--":
+                    continue
+                m = re.match(r"^(.+?)[:-](\d+)[:-](.*)$", line)
+                if not m:
+                    continue
+                rel = m.group(1).strip()
+                if rel in changed_set or _is_test_path(rel):
+                    continue
+                if rel not in sibling_hits:
+                    if len(sibling_hits) >= 6:
+                        continue
+                    sibling_hits[rel] = []
+                if len(sibling_hits[rel]) < 24:
+                    sibling_hits[rel].append(line)
+        for rel, lines in sibling_hits.items():
+            if not _append_section(rel, f"Sibling caller/surface: {rel}", "\n".join(lines)):
+                break
+
+    return included_files, "\n\n".join(sections)
+
+
+def _post_chat_findings(
+    *,
+    endpoint: str,
+    model: str,
+    api_key: str,
+    system_prompt: str,
+    user_prompt: str,
+    source: str,
+    max_tokens: int,
+    reasoning_effort: str,
+    timeout: float,
+) -> Tuple[str, List[Dict[str, Any]]]:
+    payload: Dict[str, Any] = {
+        "model": model,
+        "temperature": 0.1,
+        "max_tokens": max_tokens,
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ],
+    }
+    if reasoning_effort != "omit":
+        payload["reasoning_effort"] = reasoning_effort
+
+    url = f"{endpoint.rstrip('/')}/chat/completions"
+
+    def _send(body_obj: Dict[str, Any]) -> Dict[str, Any]:
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(body_obj).encode("utf-8"),
+            method="POST",
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {api_key}",
+            },
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+    try:
+        body = _send(payload)
+    except urllib.error.HTTPError as exc:
+        if exc.code == 400 and "reasoning_effort" in payload:
+            fallback_payload = dict(payload)
+            fallback_payload.pop("reasoning_effort", None)
+            body = _send(fallback_payload)
+        else:
+            raise
+
+    choices = body.get("choices") or []
+    if not choices:
+        raise RuntimeError(f"LLM returned no choices: {body}")
+    choice = choices[0]
+    msg = choice.get("message") or {}
+    finish_reason = choice.get("finish_reason")
+    content = str(msg.get("content") or "")
+    if not content.strip():
+        reasoning_len = len(str(msg.get("reasoning_content") or msg.get("reasoning") or ""))
+        raise RuntimeError(
+            f"LLM returned empty content (finish_reason={finish_reason!r}, reasoning_chars={reasoning_len}); "
+            "try --reasoning-effort low|none or a higher --max-tokens"
+        )
+    parsed = _extract_json_object(content)
+    summary = str(parsed.get("summary") or "").strip()
+
+    findings: List[Dict[str, Any]] = []
+    for raw_item in parsed.get("findings") or []:
+        if not isinstance(raw_item, dict):
+            continue
+        sev = str(raw_item.get("severity", "medium")).lower().strip()
+        if sev not in SEV_RANK:
+            sev = "medium"
+        try:
+            line_num = int(raw_item.get("line", 0) or 0)
+        except (TypeError, ValueError):
+            line_num = 0
+        entry: Dict[str, Any] = {
+            "source": source,
+            "severity": sev,
+            "file": str(raw_item.get("file", "")),
+            "line": line_num,
+            "title": str(raw_item.get("title", "Defect")).strip(),
+            "explanation": str(raw_item.get("explanation", "")).strip(),
+            "fix": str(raw_item.get("fix", "")).strip(),
+        }
+        reproducer = str(raw_item.get("reproducer", "")).strip()
+        if reproducer:
+            entry["reproducer"] = reproducer
+        findings.append(entry)
+    return summary, findings
+
+
 def _run_llm_review(
     *,
     endpoint: str,
@@ -197,6 +458,8 @@ def _run_llm_review(
     diff_text: str,
     semgrep_findings: List[Dict[str, Any]],
     max_diff_chars: int,
+    max_tokens: int,
+    reasoning_effort: str,
     timeout: float,
 ) -> Tuple[str, List[Dict[str, Any]]]:
     if len(diff_text) > max_diff_chars:
@@ -212,58 +475,53 @@ def _run_llm_review(
         )
 
     user_prompt = f"Review diff for `{label}`:\n\n```diff\n{diff_body}\n```{semgrep_note}"
-    payload = {
-        "model": model,
-        "temperature": 0.1,
-        "max_tokens": 4096,
-        "messages": [
-            {"role": "system", "content": SYSTEM_PROMPT},
-            {"role": "user", "content": user_prompt},
-        ],
-    }
-    url = f"{endpoint.rstrip('/')}/chat/completions"
-    req = urllib.request.Request(
-        url,
-        data=json.dumps(payload).encode("utf-8"),
-        method="POST",
-        headers={
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {api_key}",
-        },
+    return _post_chat_findings(
+        endpoint=endpoint,
+        model=model,
+        api_key=api_key,
+        system_prompt=SYSTEM_PROMPT,
+        user_prompt=user_prompt,
+        source="llm",
+        max_tokens=max_tokens,
+        reasoning_effort=reasoning_effort,
+        timeout=timeout,
     )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        body = json.loads(resp.read().decode("utf-8"))
 
-    choices = body.get("choices") or []
-    if not choices:
-        raise RuntimeError(f"LLM returned no choices: {body}")
-    content = str(choices[0].get("message", {}).get("content") or "")
-    parsed = _extract_json_object(content)
-    summary = str(parsed.get("summary") or "").strip()
 
-    findings: List[Dict[str, Any]] = []
-    for raw_item in parsed.get("findings") or []:
-        if not isinstance(raw_item, dict):
-            continue
-        sev = str(raw_item.get("severity", "medium")).lower().strip()
-        if sev not in SEV_RANK:
-            sev = "medium"
-        try:
-            line_num = int(raw_item.get("line", 0) or 0)
-        except (TypeError, ValueError):
-            line_num = 0
-        findings.append(
-            {
-                "source": "llm",
-                "severity": sev,
-                "file": str(raw_item.get("file", "")),
-                "line": line_num,
-                "title": str(raw_item.get("title", "Defect")).strip(),
-                "explanation": str(raw_item.get("explanation", "")).strip(),
-                "fix": str(raw_item.get("fix", "")).strip(),
-            }
-        )
-    return summary, findings
+def _run_adversarial_test_audit(
+    *,
+    endpoint: str,
+    model: str,
+    api_key: str,
+    label: str,
+    diff_text: str,
+    context_block: str,
+    max_diff_chars: int,
+    max_tokens: int,
+    reasoning_effort: str,
+    timeout: float,
+) -> Tuple[str, List[Dict[str, Any]]]:
+    if len(diff_text) > max_diff_chars:
+        diff_body = diff_text[:max_diff_chars] + "\n\n[... diff truncated ...]\n"
+    else:
+        diff_body = diff_text
+
+    ctx_note = f"\n\n## Related Tests & Sibling Callers\n{context_block}" if context_block else ""
+    user_prompt = (
+        f"Audit test adequacy for `{label}` assuming all existing tests pass:\n\n"
+        f"```diff\n{diff_body}\n```{ctx_note}"
+    )
+    return _post_chat_findings(
+        endpoint=endpoint,
+        model=model,
+        api_key=api_key,
+        system_prompt=TEST_AUDIT_SYSTEM_PROMPT,
+        user_prompt=user_prompt,
+        source="llm-test-audit",
+        max_tokens=max_tokens,
+        reasoning_effort=reasoning_effort,
+        timeout=timeout,
+    )
 
 
 def _format_markdown(
@@ -292,6 +550,8 @@ def _format_markdown(
         lines.append(f"### {idx}. [{f['severity'].upper()}] {f['title']} ({loc}, `{f['source']}`)")
         if f.get("explanation"):
             lines.append(f"{f['explanation']}")
+        if f.get("reproducer"):
+            lines.append(f"- **Counterexample:** {f['reproducer']}")
         if f.get("fix"):
             lines.append(f"- **Suggested fix:** {f['fix']}")
         lines.append("")
@@ -325,9 +585,37 @@ def main(argv: Optional[List[str]] = None) -> int:
         help="Bearer token for OpenAI-compatible endpoint (default: 'local').",
     )
     parser.add_argument("--max-diff-chars", type=int, default=48000, help="Truncate diff after N chars (default: 48000).")
+    parser.add_argument(
+        "--max-tokens",
+        type=int,
+        default=DEFAULT_MAX_TOKENS,
+        help=f"Max completion tokens per LLM pass (default: {DEFAULT_MAX_TOKENS}).",
+    )
+    parser.add_argument(
+        "--reasoning-effort",
+        choices=("none", "low", "medium", "high", "omit"),
+        default=os.environ.get("LOCAL_BUGBOT_REASONING_EFFORT", DEFAULT_REASONING_EFFORT),
+        help=f"Reasoning effort for thinking models (default: {DEFAULT_REASONING_EFFORT}; use 'omit' to exclude parameter).",
+    )
     parser.add_argument("--timeout", type=float, default=180.0, help="LLM HTTP timeout in seconds (default: 180).")
     parser.add_argument("--skip-semgrep", action="store_true", help="Skip deterministic Semgrep pass.")
     parser.add_argument("--skip-llm", action="store_true", help="Run deterministic Semgrep pass only.")
+    parser.add_argument(
+        "--check-tests",
+        action="store_true",
+        help="Run a fresh-context adversarial test-adequacy pass alongside diff review.",
+    )
+    parser.add_argument(
+        "--tests-only",
+        action="store_true",
+        help="Run ONLY the fresh-context adversarial test-adequacy pass (skips Semgrep and normal diff review).",
+    )
+    parser.add_argument(
+        "--max-context-chars",
+        type=int,
+        default=24000,
+        help="Max characters of test and sibling caller context for --check-tests (default: 24000).",
+    )
     parser.add_argument(
         "--fail-on",
         choices=("none", "high", "medium", "low"),
@@ -368,32 +656,48 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(f"local-bugbot: no changes found in {label}.")
         return 0
 
+    run_test_audit = bool(args.check_tests or args.tests_only)
     warnings: List[str] = []
     semgrep_findings: List[Dict[str, Any]] = []
-    if not args.skip_semgrep:
+    if not args.skip_semgrep and not args.tests_only:
         semgrep_findings, sg_warn = _run_semgrep(repo_path, changed_files)
         if sg_warn:
             warnings.append(sg_warn)
 
+    context_files: List[str] = []
+    context_block = ""
+    if run_test_audit:
+        context_files, context_block = _collect_test_context(
+            repo_path, changed_files, diff_text, args.max_context_chars
+        )
+
     if args.dry_run:
-        preview = {
+        preview: Dict[str, Any] = {
             "dry_run": True,
             "label": label,
             "endpoint": args.endpoint,
             "model": args.model,
+            "reasoning_effort": args.reasoning_effort,
+            "max_tokens": args.max_tokens,
             "diff_chars": len(diff_text),
             "changed_files": changed_files,
             "semgrep_findings": semgrep_findings,
+            "check_tests": run_test_audit,
+            "tests_only": bool(args.tests_only),
             "warnings": warnings,
         }
+        if run_test_audit:
+            preview["test_context_files"] = context_files
+            preview["test_context_chars"] = len(context_block)
         print(json.dumps(preview, indent=2))
         return 0
 
-    summary = ""
+    summary_parts: List[str] = []
     llm_findings: List[Dict[str, Any]] = []
-    if not args.skip_llm:
+    test_audit_findings: List[Dict[str, Any]] = []
+    if not args.skip_llm and not args.tests_only:
         try:
-            summary, llm_findings = _run_llm_review(
+            diff_summary, llm_findings = _run_llm_review(
                 endpoint=args.endpoint,
                 model=args.model,
                 api_key=args.api_key,
@@ -401,13 +705,38 @@ def main(argv: Optional[List[str]] = None) -> int:
                 diff_text=diff_text,
                 semgrep_findings=semgrep_findings,
                 max_diff_chars=args.max_diff_chars,
+                max_tokens=args.max_tokens,
+                reasoning_effort=args.reasoning_effort,
                 timeout=args.timeout,
             )
-        except (urllib.error.URLError, urllib.error.HTTPError, json.JSONDecodeError, ValueError, RuntimeError) as exc:
+            if diff_summary:
+                summary_parts.append(diff_summary)
+        except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, OSError, json.JSONDecodeError, ValueError, RuntimeError) as exc:
             print(f"error: LLM review failed: {exc}", file=sys.stderr)
             return 2
 
-    all_findings = semgrep_findings + llm_findings
+    if run_test_audit and not args.skip_llm:
+        try:
+            test_summary, test_audit_findings = _run_adversarial_test_audit(
+                endpoint=args.endpoint,
+                model=args.model,
+                api_key=args.api_key,
+                label=label,
+                diff_text=diff_text,
+                context_block=context_block,
+                max_diff_chars=args.max_diff_chars,
+                max_tokens=args.max_tokens,
+                reasoning_effort=args.reasoning_effort,
+                timeout=args.timeout,
+            )
+            if test_summary:
+                summary_parts.append(f"**Adversarial test audit:** {test_summary}" if not args.tests_only else test_summary)
+        except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, OSError, json.JSONDecodeError, ValueError, RuntimeError) as exc:
+            print(f"error: Adversarial test audit failed: {exc}", file=sys.stderr)
+            return 2
+
+    summary = "\n\n".join(summary_parts)
+    all_findings = semgrep_findings + llm_findings + test_audit_findings
     all_findings.sort(key=lambda x: (-SEV_RANK.get(str(x.get("severity", "low")), 1), str(x.get("file", ""))))
 
     markdown = _format_markdown(
