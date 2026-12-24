@@ -9,6 +9,7 @@ DRY_RUN=0
 SKIP_BREW=0
 WITH_AGENTALLOY=0
 WITH_SPECKIT=0
+WITH_ATOMICIQ=0
 FORCE_CONFIGS=0
 
 usage() {
@@ -21,6 +22,7 @@ Options:
   --skip-brew           Skip Homebrew Brewfile installation.
   --with-agentalloy     Install AgentAlloy v11.2.1 (native Apple Silicon Metal, ulimit -n 10240).
   --with-speckit        Install GitHub Spec Kit (`specify-cli`) for Spec-Driven Development.
+  --with-atomiciq       Install optional NOLA AI AtomicIQ CLI (`aiq`), skill, rule, and host headless wrapper.
   --force-configs       Overwrite existing ~/.claude/settings.json if present.
   -h, --help            Show this help message.
 EOF
@@ -33,6 +35,7 @@ while [[ $# -gt 0 ]]; do
     --skip-brew) SKIP_BREW=1; shift ;;
     --with-agentalloy) WITH_AGENTALLOY=1; shift ;;
     --with-speckit) WITH_SPECKIT=1; shift ;;
+    --with-atomiciq) WITH_ATOMICIQ=1; shift ;;
     --force-configs) FORCE_CONFIGS=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "Unknown argument: $1" >&2; usage; exit 2 ;;
@@ -245,8 +248,47 @@ PY
   fi
 fi
 
+# 12. Optional NOLA AI AtomicIQ integration (CLI, skill, rule, host headless daemon)
+if [[ "$WITH_ATOMICIQ" -eq 1 ]]; then
+  echo "==> Installing optional NOLA AI AtomicIQ integration ($ROLE)"
+  run mkdir -p "$HOME/.config/atomiciq" "$HOME/.agents/skills/atomiciq"
+  run chmod 700 "$HOME/.config/atomiciq"
+  run cp "$SCRIPT_DIR/bin/aiq" "$HOME/.local/bin/aiq"
+  run chmod 755 "$HOME/.local/bin/aiq"
+  run cp "$SCRIPT_DIR/config/rules/optional/atomiciq-workflow.md" "$HOME/.gemini/config/rules/atomiciq-workflow.md"
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    echo "[dry-run] rsync -a $SCRIPT_DIR/skills/atomiciq/ $HOME/.agents/skills/atomiciq/"
+  else
+    rsync -a "$SCRIPT_DIR/skills/atomiciq/" "$HOME/.agents/skills/atomiciq/"
+  fi
+  run ln -sfn "$HOME/.agents/skills/atomiciq" "$HOME/.gemini/config/skills/atomiciq"
+  run ln -sfn "$HOME/.agents/skills/atomiciq" "$HOME/.claude/skills/atomiciq"
+
+  if [[ "$ROLE" == "host" ]]; then
+    run cp "$SCRIPT_DIR/bin/atomiciq-headless.sh" "$HOME/.local/bin/atomiciq-headless.sh"
+    run chmod 755 "$HOME/.local/bin/atomiciq-headless.sh"
+    run mkdir -p "$HOME/Library/LaunchAgents"
+    UID_NUM="$(id -u)"
+    atomiciq_tmpl="$SCRIPT_DIR/launchagents/optional/com.agentfactory.atomiciq.plist.tmpl"
+    atomiciq_plist="$HOME/Library/LaunchAgents/com.agentfactory.atomiciq.plist"
+    if [[ "$DRY_RUN" -eq 1 ]]; then
+      echo "[dry-run] render $atomiciq_tmpl -> $atomiciq_plist (plutil -lint + launchctl bootstrap gui/$UID_NUM)"
+    else
+      sed "s|__HOME__|$HOME|g" "$atomiciq_tmpl" > "$atomiciq_plist"
+      plutil -lint "$atomiciq_plist"
+      launchctl bootout "gui/$UID_NUM" "$atomiciq_plist" 2>/dev/null || true
+      launchctl bootstrap "gui/$UID_NUM" "$atomiciq_plist"
+    fi
+  fi
+fi
+
 echo "==> Setup complete ($ROLE)."
 echo "Next steps:"
 echo "  1. On the host, copy shell/zshrc.host.example snippet into ~/.zshrc and populate ~/.config/secrets/env (chmod 600)."
 echo "  2. If using jev-decide, place your OpenRouter key in ~/.config/openrouter/api_key (chmod 600)."
-echo "  3. On your laptop, adapt config/ssh/config.template into ~/.ssh/config."
+if [[ "$WITH_ATOMICIQ" -eq 1 ]]; then
+  echo "  3. On your laptop, adapt config/ssh/config.template into ~/.ssh/config (uncomment the port 8880 LocalForward for AtomicIQ)."
+  echo "  4. Install AtomicIQ locally on the host and save a scoped API key in ~/.config/atomiciq/api_key (chmod 600)."
+else
+  echo "  3. On your laptop, adapt config/ssh/config.template into ~/.ssh/config."
+fi

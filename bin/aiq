@@ -1,0 +1,1118 @@
+#!/usr/bin/env python3
+"""Global CLI wrapper for AtomicIQ External API (/ext/v1)."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import mimetypes
+import os
+import re
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+DEFAULT_BASE_URL = "http://127.0.0.1:8880"
+DEFAULT_KEY_FILE = Path.home() / ".config" / "atomiciq" / "api_key"
+DEFAULT_SYNC_CACHE = Path.home() / ".cache" / "atomiciq" / "sync-state.json"
+DEFAULT_TIMEOUT = 120.0
+SYNC_EXTENSIONS = {".md", ".markdown", ".txt"}
+SYNC_IGNORE_DIRS = {".git", ".venv", "venv", "node_modules", "__pycache__"}
+
+
+def _parse_key_file(path: Path) -> str:
+    if (path.stat().st_mode & 0o077) != 0:
+        print(
+            f"warning: key file {path} has permissive mode; recommend `chmod 600 {path}`",
+            file=sys.stderr,
+        )
+    for raw_line in path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[len("export ") :].strip()
+        if line.startswith("ATOMICIQ_API_KEY="):
+            line = line[len("ATOMICIQ_API_KEY=") :].strip()
+        if len(line) >= 2 and line[0] == line[-1] and line[0] in ("'", '"'):
+            line = line[1:-1].strip()
+        if line:
+            return line
+    return ""
+
+
+def _load_api_key() -> str:
+    env_key = os.environ.get("ATOMICIQ_API_KEY", "").strip()
+    if env_key:
+        return env_key
+    key_file_env = os.environ.get("ATOMICIQ_API_KEY_FILE", "").strip()
+    key_path = Path(key_file_env).expanduser() if key_file_env else DEFAULT_KEY_FILE
+    if key_path.is_file():
+        return _parse_key_file(key_path)
+    return ""
+
+
+def _read_text_input(inline: str | None, file_path: str | None, label: str) -> str:
+    if inline is not None:
+        return inline
+    if file_path == "-":
+        return sys.stdin.read()
+    if file_path:
+        return Path(file_path).expanduser().read_text(encoding="utf-8")
+    raise ValueError(f"Provide {label}.")
+
+
+def _encode_multipart(
+    fields: list[tuple[str, str]],
+    file_field: str,
+    file_path: Path,
+) -> tuple[bytes, str, str]:
+    boundary = f"----AtomicIQBoundary{uuid.uuid4().hex}"
+    content_type = mimetypes.guess_type(file_path.name)[0] or "application/octet-stream"
+    file_bytes = file_path.read_bytes()
+    safe_name = file_path.name.replace("\\", "\\\\").replace('"', '\\"')
+
+    chunks: list[bytes] = []
+    for name, value in fields:
+        chunks.append(
+            (
+                f"--{boundary}\r\n"
+                f'Content-Disposition: form-data; name="{name}"\r\n\r\n'
+                f"{value}\r\n"
+            ).encode("utf-8")
+        )
+    chunks.append(
+        (
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="{file_field}"; filename="{safe_name}"\r\n'
+            f"Content-Type: {content_type}\r\n\r\n"
+        ).encode("utf-8")
+    )
+    chunks.append(file_bytes)
+    chunks.append(f"\r\n--{boundary}--\r\n".encode("utf-8"))
+    body = b"".join(chunks)
+    return body, f"multipart/form-data; boundary={boundary}", content_type
+
+
+def _print_json(data: Any, compact: bool) -> None:
+    if compact:
+        print(json.dumps(data))
+    else:
+        print(json.dumps(data, indent=2))
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    sub_common = argparse.ArgumentParser(add_help=False)
+    sub_common.add_argument("--base-url", default=argparse.SUPPRESS, help=argparse.SUPPRESS)
+    sub_common.add_argument("--timeout", type=float, default=argparse.SUPPRESS, help=argparse.SUPPRESS)
+    sub_common.add_argument("--dry-run", action="store_true", default=argparse.SUPPRESS, help=argparse.SUPPRESS)
+    sub_common.add_argument("--compact", action="store_true", default=argparse.SUPPRESS, help=argparse.SUPPRESS)
+
+    parser = argparse.ArgumentParser(
+        prog="aiq",
+        description="CLI client for AtomicIQ External API (/ext/v1).",
+    )
+    parser.add_argument(
+        "--base-url",
+        default=os.environ.get("ATOMICIQ_BASE_URL", DEFAULT_BASE_URL),
+        help=f"AtomicIQ base URL (default: {DEFAULT_BASE_URL}).",
+    )
+    parser.add_argument(
+        "--timeout",
+        type=float,
+        default=DEFAULT_TIMEOUT,
+        help=f"HTTP timeout in seconds (default: {int(DEFAULT_TIMEOUT)}).",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Print HTTP request metadata and payload (with redacted auth) without calling API.",
+    )
+    parser.add_argument(
+        "--compact",
+        action="store_true",
+        help="Emit single-line compact JSON instead of pretty-printed JSON.",
+    )
+
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_health = sub.add_parser("health", parents=[sub_common], help="Check /ext/v1/health (or --live).")
+    p_health.add_argument("--live", action="store_true", help="Hit unauthenticated /ext/v1/health/live.")
+
+    sub.add_parser("libraries", parents=[sub_common], help="List AtomicIQ libraries.")
+
+    p_cols = sub.add_parser("collections", parents=[sub_common], help="List collections.")
+    p_cols.add_argument("--limit", type=int)
+    p_cols.add_argument("--cursor")
+
+    p_create_col = sub.add_parser("create-collection", parents=[sub_common], help="Create a collection.")
+    p_create_col.add_argument("--name", required=True)
+    p_create_col.add_argument("--slug")
+    p_create_col.add_argument("--description")
+
+    p_docs = sub.add_parser("docs", parents=[sub_common], help="List documents.")
+    p_docs.add_argument("--collection", dest="collection_id")
+    p_docs.add_argument("--search")
+    p_docs.add_argument("--status")
+    p_docs.add_argument("--limit", type=int)
+    p_docs.add_argument("--cursor")
+
+    p_passages = sub.add_parser("passages", parents=[sub_common], help="Get passages for a document.")
+    p_passages.add_argument("doc_id")
+
+    p_search = sub.add_parser("search", parents=[sub_common], help="Search passages.")
+    p_search.add_argument("query")
+    p_search.add_argument("--collection", action="append", default=[], dest="collection_ids")
+    p_search.add_argument("--doc", action="append", default=[], dest="document_ids")
+    p_search.add_argument("--top-k", type=int, dest="top_k")
+    p_search.add_argument("--as-of", dest="as_of")
+
+    p_ask = sub.add_parser("ask", parents=[sub_common], help="Ask a grounded question (/ext/v1/ask).")
+    p_ask.add_argument("question")
+    p_ask.add_argument("--collection", action="append", default=[], dest="collection_ids")
+    p_ask.add_argument("--doc", action="append", default=[], dest="document_ids")
+    p_ask.add_argument("--mode")
+    p_ask.add_argument("--strictness", choices=["fail_closed", "advisory"])
+    p_ask.add_argument("--quotes-only", action="store_true", dest="quotes_only")
+    p_ask.add_argument("--as-of", dest="as_of")
+    p_ask.add_argument("--decision-date", dest="decision_date")
+    p_ask.add_argument("--session-id", dest="session_id")
+    p_ask.add_argument("--response-instructions", dest="response_instructions")
+
+    p_val = sub.add_parser("validate", parents=[sub_common], help="Validate draft text or claims.")
+    val_grp = p_val.add_mutually_exclusive_group()
+    val_grp.add_argument("--text", help="Inline draft text.")
+    val_grp.add_argument("--file", help="Path to draft text file, or '-' for stdin.")
+    p_val.add_argument("--claim", action="append", default=[], dest="claims", help="Explicit claim to validate (repeatable).")
+    p_val.add_argument("--collection", action="append", default=[], dest="collection_ids")
+    p_val.add_argument("--doc", action="append", default=[], dest="document_ids")
+    p_val.add_argument("--rule-enforcement", choices=["strict", "advisory"], dest="rule_enforcement")
+
+    p_rules = sub.add_parser("rules", parents=[sub_common], help="Evaluate symbolic rules (/ext/v1/rules/evaluate).")
+    rules_grp = p_rules.add_mutually_exclusive_group(required=True)
+    rules_grp.add_argument("--scenario", help="Inline scenario text.")
+    rules_grp.add_argument("--scenario-file", help="Path to scenario file, or '-' for stdin.")
+    p_rules.add_argument("--collection", action="append", default=[], dest="collection_ids")
+    p_rules.add_argument("--doc", action="append", default=[], dest="document_ids")
+    p_rules.add_argument("--decision-date", dest="decision_date")
+
+    p_conf = sub.add_parser("conflicts", parents=[sub_common], help="List detected conflicts.")
+    p_conf.add_argument("--collection", dest="collection_id")
+    p_conf.add_argument("--status")
+    p_conf.add_argument("--limit", type=int)
+    p_conf.add_argument("--cursor")
+
+    p_it = sub.add_parser("ingest-text", parents=[sub_common], help="Ingest text or Markdown into AtomicIQ.")
+    p_it.add_argument("--title", required=True)
+    it_grp = p_it.add_mutually_exclusive_group(required=True)
+    it_grp.add_argument("--content", help="Inline document content.")
+    it_grp.add_argument("--file", help="Path to text/Markdown file, or '-' for stdin.")
+    p_it.add_argument("--collection", dest="collection_id")
+    p_it.add_argument("--format", default="markdown", choices=["markdown", "text"])
+    p_it.add_argument("--author")
+    p_it.add_argument(
+        "--publication-date",
+        dest="publication_date",
+        help="Publication date (YYYY-MM-DD), required by AtomicIQ attribution checks.",
+    )
+    p_it.add_argument("--external-id", dest="external_id")
+    p_it.add_argument("--replace-doc-id", dest="replace_doc_id")
+    p_it.add_argument("--topic", action="append", default=[], dest="topics")
+
+    p_if = sub.add_parser("ingest-file", parents=[sub_common], help="Upload a file to AtomicIQ (/ext/v1/ingest/files).")
+    p_if.add_argument("path")
+    p_if.add_argument("--collection", dest="collection_id")
+    p_if.add_argument("--title")
+    p_if.add_argument("--author")
+    p_if.add_argument(
+        "--publication-date",
+        dest="publication_date",
+        help="Publication date (YYYY-MM-DD), required by AtomicIQ attribution checks.",
+    )
+    p_if.add_argument("--topic", action="append", default=[], dest="topics")
+
+    p_jobs = sub.add_parser("jobs", parents=[sub_common], help="List ingest jobs or get a single job.")
+    p_jobs.add_argument("--job-id", dest="job_id")
+
+    p_gate = sub.add_parser(
+        "gate",
+        parents=[sub_common],
+        help="Offline-safe pre-PR contradiction & claim-validation gate.",
+    )
+    p_gate.add_argument("--base", default="main", help="Git base ref for changed Markdown discovery (default: main).")
+    p_gate.add_argument("--collection", dest="collection_id")
+    p_gate.add_argument("--file", action="append", default=[], dest="files", help="Explicit Markdown file(s) to validate.")
+    p_gate.add_argument("--strict-conflicts", action="store_true", help="Exit 1 if unresolved_count > 0.")
+    p_gate.add_argument(
+        "--strict-validate",
+        action="store_true",
+        help="Exit 1 if any validated claim is contradicted or validation errors occur (or set ATOMICIQ_STRICT_VALIDATE=1).",
+    )
+    p_gate.add_argument(
+        "--validate",
+        action="store_true",
+        help="Force-enable /ext/v1/claims/validate on target Markdown files (enabled by default).",
+    )
+    p_gate.add_argument(
+        "--no-validate",
+        action="store_true",
+        help="Skip /ext/v1/claims/validate (or set ATOMICIQ_ENABLE_VALIDATE=0).",
+    )
+    p_gate.add_argument("--probe-timeout", type=float, default=2.0, help="Liveness probe timeout in seconds (default: 2).")
+
+    p_sync = sub.add_parser(
+        "sync",
+        parents=[sub_common],
+        help="Idempotently sync Markdown/text docs using SHA-256 cache & replace_doc_id.",
+    )
+    p_sync.add_argument("paths", nargs="+", help="Files or directories to sync.")
+    p_sync.add_argument("--collection", dest="collection_id")
+    p_sync.add_argument(
+        "--author",
+        default=os.environ.get("ATOMICIQ_DEFAULT_AUTHOR", "Engineering"),
+        help="Attribution author (default: ATOMICIQ_DEFAULT_AUTHOR or 'Engineering').",
+    )
+    p_sync.add_argument("--topic", action="append", default=[], dest="topics")
+    p_sync.add_argument("--wait", action="store_true", help="Wait for ingest jobs to complete and store final doc_id.")
+    p_sync.add_argument("--force", action="store_true", help="Re-ingest even if SHA-256 matches local cache.")
+    p_sync.add_argument("--require-online", action="store_true", help="Exit 1 instead of skipping when AtomicIQ is unreachable.")
+    p_sync.add_argument("--probe-timeout", type=float, default=2.0, help="Liveness probe timeout in seconds (default: 2).")
+
+    return parser
+
+
+def _build_request_spec(args: argparse.Namespace) -> dict[str, Any]:
+    cmd = args.command
+    if cmd == "health":
+        if args.live:
+            return {"method": "GET", "path": "/ext/v1/health/live", "auth": False}
+        return {"method": "GET", "path": "/ext/v1/health", "auth": True}
+
+    if cmd == "libraries":
+        return {"method": "GET", "path": "/ext/v1/libraries", "auth": True}
+
+    if cmd == "collections":
+        params = {k: v for k, v in [("limit", args.limit), ("cursor", args.cursor)] if v is not None}
+        return {"method": "GET", "path": "/ext/v1/collections", "params": params, "auth": True}
+
+    if cmd == "create-collection":
+        body: dict[str, Any] = {"name": args.name}
+        if args.slug is not None:
+            body["slug"] = args.slug
+        if args.description is not None:
+            body["description"] = args.description
+        return {"method": "POST", "path": "/ext/v1/collections", "json": body, "auth": True}
+
+    if cmd == "docs":
+        params = {
+            k: v
+            for k, v in [
+                ("collection_id", args.collection_id),
+                ("search", args.search),
+                ("status", args.status),
+                ("limit", args.limit),
+                ("cursor", args.cursor),
+            ]
+            if v is not None
+        }
+        return {"method": "GET", "path": "/ext/v1/documents", "params": params, "auth": True}
+
+    if cmd == "passages":
+        encoded_id = urllib.parse.quote(args.doc_id, safe="")
+        return {"method": "GET", "path": f"/ext/v1/documents/{encoded_id}/passages", "auth": True}
+
+    if cmd == "search":
+        body = {"query": args.query}
+        if args.collection_ids:
+            body["collection_ids"] = args.collection_ids
+        if args.document_ids:
+            body["document_ids"] = args.document_ids
+        if args.top_k is not None:
+            body["top_k"] = args.top_k
+        if args.as_of is not None:
+            body["as_of"] = args.as_of
+        return {"method": "POST", "path": "/ext/v1/search", "json": body, "auth": True}
+
+    if cmd == "ask":
+        body = {"question": args.question, "stream": False}
+        if args.collection_ids:
+            body["collection_ids"] = args.collection_ids
+        if args.document_ids:
+            body["document_ids"] = args.document_ids
+        if args.mode is not None:
+            body["mode"] = args.mode
+        if args.strictness is not None:
+            body["strictness"] = args.strictness
+        if args.quotes_only:
+            body["quotes_only"] = True
+        if args.as_of is not None:
+            body["as_of"] = args.as_of
+        if args.decision_date is not None:
+            body["decision_date"] = args.decision_date
+        if args.session_id is not None:
+            body["session_id"] = args.session_id
+        if args.response_instructions is not None:
+            body["response_instructions"] = args.response_instructions
+        return {"method": "POST", "path": "/ext/v1/ask", "json": body, "auth": True}
+
+    if cmd == "validate":
+        if args.text is None and args.file is None and not args.claims:
+            raise ValueError("Provide --text, --file, and/or at least one --claim.")
+        body: dict[str, Any] = {}
+        if args.text is not None or args.file is not None:
+            body["draft_text"] = _read_text_input(args.text, args.file, "--text or --file")
+        if args.claims:
+            body["claims"] = args.claims
+        if args.collection_ids:
+            body["collection_ids"] = args.collection_ids
+        if args.document_ids:
+            body["document_ids"] = args.document_ids
+        if args.rule_enforcement is not None:
+            body["rule_enforcement"] = args.rule_enforcement
+        return {"method": "POST", "path": "/ext/v1/claims/validate", "json": body, "auth": True}
+
+    if cmd == "rules":
+        scenario_text = _read_text_input(args.scenario, args.scenario_file, "--scenario or --scenario-file")
+        body = {"scenario_text": scenario_text}
+        if args.collection_ids:
+            body["collection_ids"] = args.collection_ids
+        if args.document_ids:
+            body["document_ids"] = args.document_ids
+        if args.decision_date is not None:
+            body["decision_date"] = args.decision_date
+        return {"method": "POST", "path": "/ext/v1/rules/evaluate", "json": body, "auth": True}
+
+    if cmd == "conflicts":
+        params = {
+            k: v
+            for k, v in [
+                ("collection_id", args.collection_id),
+                ("status", args.status),
+                ("limit", args.limit),
+                ("cursor", args.cursor),
+            ]
+            if v is not None
+        }
+        return {"method": "GET", "path": "/ext/v1/conflicts", "params": params, "auth": True}
+
+    if cmd == "ingest-text":
+        content = _read_text_input(args.content, args.file, "--content or --file")
+        body = {
+            "title": args.title,
+            "content": content,
+            "format": args.format,
+        }
+        if args.collection_id is not None:
+            body["collection_id"] = args.collection_id
+        if args.author is not None:
+            body["author"] = args.author
+        if args.publication_date is not None:
+            body["publication_date"] = args.publication_date
+        if args.external_id is not None:
+            body["external_id"] = args.external_id
+        if args.replace_doc_id is not None:
+            body["replace_doc_id"] = _normalize_replace_doc_id(args.replace_doc_id)
+        if args.topics:
+            body["topics"] = args.topics
+        return {"method": "POST", "path": "/ext/v1/ingest/text", "json": body, "auth": True}
+
+    if cmd == "ingest-file":
+        file_path = Path(args.path).expanduser()
+        if not file_path.is_file():
+            raise ValueError(f"File not found: {file_path}")
+        fields: list[tuple[str, str]] = []
+        if args.collection_id is not None:
+            fields.append(("collection_id", args.collection_id))
+        if args.title is not None:
+            fields.append(("title", args.title))
+        if args.author is not None:
+            fields.append(("author", args.author))
+        if args.publication_date is not None:
+            fields.append(("publication_date", args.publication_date))
+        for topic in args.topics:
+            fields.append(("topics", topic))
+        raw_body, content_type, file_ct = _encode_multipart(fields, "file", file_path)
+        return {
+            "method": "POST",
+            "path": "/ext/v1/ingest/files",
+            "raw_body": raw_body,
+            "content_type": content_type,
+            "dry_run_body": {
+                "multipart_fields": fields,
+                "file": {
+                    "filename": file_path.name,
+                    "content_type": file_ct,
+                    "bytes": len(file_path.read_bytes()),
+                },
+            },
+            "auth": True,
+        }
+
+    if cmd == "jobs":
+        if args.job_id:
+            encoded_id = urllib.parse.quote(args.job_id, safe="")
+            return {"method": "GET", "path": f"/ext/v1/ingest/jobs/{encoded_id}", "auth": True}
+        return {"method": "GET", "path": "/ext/v1/ingest/jobs", "auth": True}
+
+    raise ValueError(f"Unsupported command: {cmd}")
+
+
+def _normalize_replace_doc_id(doc_id: str) -> str:
+    # /ext/v1/documents returns "pub:<pub_id>:doc:<item_id>" while ingest/text validates replace_doc_ref as "<pub_id>.<item_id>".
+    m = re.match(r"^pub:([1-9][0-9]*):doc:([1-9][0-9]*)$", doc_id.strip())
+    if m:
+        return f"{m.group(1)}.{m.group(2)}"
+    return doc_id.strip()
+
+
+def _api_request(
+    base_url: str,
+    method: str,
+    path: str,
+    api_key: str | None = None,
+    params: dict[str, Any] | None = None,
+    json_body: dict[str, Any] | None = None,
+    timeout: float = 60.0,
+) -> Any:
+    url = f"{base_url}{path}"
+    clean_params = {k: v for k, v in (params or {}).items() if v is not None}
+    if clean_params:
+        url = f"{url}?{urllib.parse.urlencode(clean_params)}"
+    headers: dict[str, str] = {"Accept": "application/json"}
+    data: bytes | None = None
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    if json_body is not None:
+        headers["Content-Type"] = "application/json"
+        data = json.dumps(json_body).encode("utf-8")
+    req = urllib.request.Request(url, data=data, method=method, headers=headers)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        raw = resp.read().decode("utf-8", errors="replace")
+        try:
+            return json.loads(raw)
+        except json.JSONDecodeError:
+            return {"raw": raw}
+
+
+def _probe_live(base_url: str, probe_timeout: float) -> tuple[bool, str | None]:
+    try:
+        _api_request(base_url, "GET", "/ext/v1/health/live", timeout=probe_timeout)
+        return True, None
+    except urllib.error.HTTPError as exc:
+        return False, f"HTTP {exc.code}"
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        reason = getattr(exc, "reason", None)
+        return False, str(reason if reason is not None else exc)
+
+
+def _git_changed_markdown(base_ref: str) -> list[str]:
+    try:
+        res = subprocess.run(
+            ["git", "diff", "--name-only", "--diff-filter=ACMR", f"{base_ref}...HEAD", "--", "*.md"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if res.returncode != 0:
+            return []
+        return [line.strip() for line in res.stdout.splitlines() if line.strip()]
+    except OSError:
+        return []
+
+
+def _cmd_gate(args: argparse.Namespace, base_url: str) -> int:
+    strict_conflicts = bool(args.strict_conflicts or os.environ.get("ATOMICIQ_STRICT_CONFLICTS") == "1")
+    strict_validate = bool(args.strict_validate or os.environ.get("ATOMICIQ_STRICT_VALIDATE") == "1")
+    if args.no_validate:
+        validate_enabled = False
+    elif args.validate:
+        validate_enabled = True
+    else:
+        validate_enabled = os.environ.get("ATOMICIQ_ENABLE_VALIDATE", "1").strip().lower() not in ("0", "false", "no", "off")
+    target_files = list(args.files) if args.files else (_git_changed_markdown(args.base) if validate_enabled else [])
+
+    if args.dry_run:
+        _print_json(
+            {
+                "status": "dry_run",
+                "base_url": base_url,
+                "collection_id": args.collection_id,
+                "strict_conflicts": strict_conflicts,
+                "strict_validate": strict_validate,
+                "validate_enabled": validate_enabled,
+                "target_files": target_files,
+                "probe_timeout": args.probe_timeout,
+            },
+            compact=args.compact,
+        )
+        return 0
+
+    online, detail = _probe_live(base_url, args.probe_timeout)
+    if not online:
+        _print_json({"status": "skipped", "reason": "atomiciq_unreachable", "detail": detail}, compact=args.compact)
+        return 0
+
+    api_key = _load_api_key()
+    if not api_key:
+        _print_json({"status": "skipped", "reason": "api_key_missing"}, compact=args.compact)
+        return 0
+
+    try:
+        conf_resp = _api_request(
+            base_url,
+            "GET",
+            "/ext/v1/conflicts",
+            api_key=api_key,
+            params={"status": "unresolved", "limit": 20, "collection_id": args.collection_id},
+            timeout=args.timeout,
+        )
+    except urllib.error.HTTPError as exc:
+        err_body = exc.read().decode("utf-8", errors="replace")
+        print(f"error: AtomicIQ HTTP {exc.code} during conflicts check: {err_body}", file=sys.stderr)
+        return 1
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        _print_json({"status": "skipped", "reason": "atomiciq_unreachable", "detail": str(exc)}, compact=args.compact)
+        return 0
+
+    unresolved_count = int(conf_resp.get("unresolved_count", 0) or 0)
+    confirmed_count = int(conf_resp.get("confirmed_conflict_count", 0) or 0)
+    items: list[dict[str, Any]] = []
+    for item in conf_resp.get("data") or []:
+        if isinstance(item, dict):
+            summary = {
+                k: item[k]
+                for k in ("conflict_id", "id", "status", "summary", "description", "reason")
+                if k in item and item[k] is not None
+            }
+            items.append(summary or item)
+
+    total_contradicted = 0
+    val_error = False
+    if not validate_enabled:
+        claim_validation: dict[str, Any] = {
+            "status": "disabled",
+            "reason": "Disabled via --no-validate or ATOMICIQ_ENABLE_VALIDATE=0",
+        }
+    else:
+        val_results: list[dict[str, Any]] = []
+        for raw_path in target_files:
+            fpath = Path(raw_path).expanduser()
+            if not fpath.is_file():
+                continue
+            text = fpath.read_text(encoding="utf-8").strip()
+            if not text:
+                continue
+            body: dict[str, Any] = {"draft_text": text[:50000], "rule_enforcement": "strict"}
+            if args.collection_id:
+                body["collection_ids"] = [args.collection_id]
+            try:
+                vres = _api_request(
+                    base_url,
+                    "POST",
+                    "/ext/v1/claims/validate",
+                    api_key=api_key,
+                    json_body=body,
+                    timeout=args.timeout,
+                )
+                counts = vres.get("counts") if isinstance(vres.get("counts"), dict) else {}
+                contradicted = int(counts.get("contradicted_count", 0) or 0)
+                total_contradicted += contradicted
+                flagged_claims = [
+                    {
+                        k: item.get(k)
+                        for k in ("claim_text", "status", "score", "evidence", "source")
+                        if item.get(k) is not None
+                    }
+                    for item in (vres.get("results") or [])
+                    if isinstance(item, dict) and str(item.get("status") or "").lower() in ("contradicted", "uncertain")
+                ]
+                val_results.append(
+                    {
+                        "file": str(fpath),
+                        "counts": counts,
+                        "flagged_claims": flagged_claims,
+                    }
+                )
+            except urllib.error.HTTPError as exc:
+                err_body = exc.read().decode("utf-8", errors="replace")
+                val_error = True
+                val_results.append({"file": str(fpath), "error": f"HTTP {exc.code}: {err_body}"})
+            except TimeoutError:
+                val_error = True
+                val_results.append({"file": str(fpath), "error": f"Timed out after {args.timeout:g}s"})
+            except (urllib.error.URLError, OSError) as exc:
+                val_error = True
+                val_results.append({"file": str(fpath), "error": str(getattr(exc, "reason", exc))})
+        claim_validation = {
+            "status": "error" if val_error else ("contradicted" if total_contradicted > 0 else "ok"),
+            "files_checked": len(val_results),
+            "contradicted_count": total_contradicted,
+            "results": val_results,
+        }
+
+    conflicts_failed = strict_conflicts and unresolved_count > 0
+    validate_failed = strict_validate and (total_contradicted > 0 or val_error)
+    if conflicts_failed or validate_failed:
+        overall = "fail"
+    elif unresolved_count > 0 or total_contradicted > 0 or val_error:
+        overall = "warn"
+    else:
+        overall = "pass"
+
+    _print_json(
+        {
+            "status": overall,
+            "conflicts": {
+                "unresolved_count": unresolved_count,
+                "confirmed_conflict_count": confirmed_count,
+                "items": items,
+            },
+            "claim_validation": claim_validation,
+        },
+        compact=args.compact,
+    )
+    return 1 if overall == "fail" else 0
+
+
+def _collect_sync_files(raw_paths: list[str]) -> list[Path]:
+    seen: set[Path] = set()
+    files: list[Path] = []
+    for raw in raw_paths:
+        p = Path(raw).expanduser()
+        if not p.exists():
+            raise ValueError(f"Path not found: {p}")
+        resolved = p.resolve()
+        if resolved.is_file():
+            if resolved not in seen:
+                seen.add(resolved)
+                files.append(resolved)
+        elif resolved.is_dir():
+            for root, dirs, filenames in os.walk(resolved):
+                dirs[:] = sorted(d for d in dirs if d not in SYNC_IGNORE_DIRS)
+                for fname in sorted(filenames):
+                    fp = (Path(root) / fname).resolve()
+                    if fp.suffix.lower() in SYNC_EXTENSIONS and fp not in seen:
+                        seen.add(fp)
+                        files.append(fp)
+    if not files:
+        raise ValueError("No matching .md or .txt files found in paths.")
+    return files
+
+
+def _derive_doc_metadata(path: Path, content: str) -> dict[str, str]:
+    parent_str = str(path.parent)
+    toplevel: Path | None = None
+    try:
+        res = subprocess.run(
+            ["git", "-C", parent_str, "rev-parse", "--show-toplevel"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            toplevel = Path(res.stdout.strip()).resolve()
+    except OSError:
+        toplevel = None
+
+    if toplevel is not None:
+        try:
+            rel_path = path.relative_to(toplevel).as_posix()
+        except ValueError:
+            rel_path = path.name
+        external_id = f"{toplevel.name}:{rel_path}"
+        scope_prefix = toplevel.name
+    else:
+        rel_path = path.name
+        external_id = f"{path.parent.name}:{path.name}"
+        scope_prefix = path.parent.name
+
+    title = ""
+    for line in content.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        m = re.match(r"^#{1,6}\s+(.+?)\s*#*$", stripped)
+        if m:
+            title = m.group(1).strip()
+            break
+    if not title:
+        title = f"{scope_prefix}: {rel_path}"
+    title = title[:500]
+
+    pub_date = ""
+    try:
+        res = subprocess.run(
+            ["git", "-C", parent_str, "log", "-1", "--format=%cs", "--", path.name],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if res.returncode == 0:
+            candidate = res.stdout.strip()
+            if re.match(r"^\d{4}-\d{2}-\d{2}$", candidate):
+                pub_date = candidate
+    except OSError:
+        pub_date = ""
+    if not pub_date:
+        pub_date = datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc).strftime("%Y-%m-%d")
+
+    fmt = "markdown" if path.suffix.lower() in (".md", ".markdown") else "text"
+    return {
+        "title": title,
+        "publication_date": pub_date,
+        "external_id": external_id[:256],
+        "format": fmt,
+    }
+
+
+def _load_sync_cache(cache_path: Path) -> dict[str, Any]:
+    if not cache_path.is_file():
+        return {}
+    try:
+        data = json.loads(cache_path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def _save_sync_cache(cache_path: Path, data: dict[str, Any]) -> None:
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = cache_path.with_name(f".{cache_path.name}.{os.getpid()}.tmp")
+    tmp_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp_path, cache_path)
+
+
+def _poll_ingest_job(base_url: str, api_key: str, job_id: str, timeout_s: float) -> tuple[str, str | None, str | None]:
+    terminal = {"succeeded", "completed", "done", "failed", "error", "cancelled", "canceled"}
+    deadline = time.monotonic() + timeout_s
+    encoded = urllib.parse.quote(job_id, safe="")
+    while True:
+        resp = _api_request(base_url, "GET", f"/ext/v1/ingest/jobs/{encoded}", api_key=api_key, timeout=30.0)
+        st = str(resp.get("status") or resp.get("state") or "").lower()
+        doc_id = resp.get("doc_id")
+        if st in terminal:
+            err = resp.get("error")
+            return st, doc_id, (json.dumps(err) if err else None)
+        if time.monotonic() >= deadline:
+            return "timeout", doc_id, f"Timed out polling job {job_id} after {timeout_s:.0f}s"
+        time.sleep(2.0)
+
+
+def _cmd_sync(args: argparse.Namespace, base_url: str) -> int:
+    try:
+        files = _collect_sync_files(args.paths)
+    except (OSError, ValueError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+    cache_env = os.environ.get("ATOMICIQ_SYNC_CACHE", "").strip()
+    cache_path = Path(cache_env).expanduser() if cache_env else DEFAULT_SYNC_CACHE
+    cache = _load_sync_cache(cache_path)
+
+    prepared: list[dict[str, Any]] = []
+    for path in files:
+        content = path.read_text(encoding="utf-8")
+        if not content.strip():
+            continue
+        sha256 = hashlib.sha256(content.encode("utf-8")).hexdigest()
+        meta = _derive_doc_metadata(path, content)
+        cache_key = f"{base_url}|{args.collection_id or 'default'}|{path}"
+        cached = cache.get(cache_key) if isinstance(cache.get(cache_key), dict) else {}
+        prepared.append(
+            {
+                "path": path,
+                "content": content,
+                "sha256": sha256,
+                "cache_key": cache_key,
+                "cached": cached,
+                **meta,
+            }
+        )
+
+    if args.dry_run:
+        plan_items: list[dict[str, Any]] = []
+        for item in prepared:
+            cached = item["cached"]
+            if not args.force and cached.get("sha256") == item["sha256"]:
+                action = "skip_unchanged"
+            elif cached.get("doc_id"):
+                action = "update"
+            else:
+                action = "create"
+            plan_items.append(
+                {
+                    "path": str(item["path"]),
+                    "action": action,
+                    "title": item["title"],
+                    "author": args.author,
+                    "publication_date": item["publication_date"],
+                    "external_id": item["external_id"],
+                    "replace_doc_id": cached.get("doc_id"),
+                }
+            )
+        _print_json(
+            {"status": "dry_run", "cache_file": str(cache_path), "items": plan_items},
+            compact=args.compact,
+        )
+        return 0
+
+    online, detail = _probe_live(base_url, args.probe_timeout)
+    if not online:
+        payload = {"status": "skipped", "reason": "atomiciq_unreachable", "detail": detail}
+        if args.require_online:
+            print(f"error: AtomicIQ unreachable at {base_url}: {detail}", file=sys.stderr)
+            return 1
+        _print_json(payload, compact=args.compact)
+        return 0
+
+    api_key = _load_api_key()
+    if not api_key:
+        print(
+            "error: AtomicIQ API key not found. Create a scoped key in AtomicIQ "
+            "(http://127.0.0.1:8880 -> Settings -> API & Integrations -> Create API key) "
+            f"and save it to {DEFAULT_KEY_FILE} (`chmod 600 {DEFAULT_KEY_FILE}`) "
+            "or set ATOMICIQ_API_KEY.",
+            file=sys.stderr,
+        )
+        return 2
+
+    existing_by_title: dict[str, str] = {}
+    try:
+        docs_resp = _api_request(
+            base_url,
+            "GET",
+            "/ext/v1/documents",
+            api_key=api_key,
+            params={"collection_id": args.collection_id, "limit": 200},
+            timeout=args.timeout,
+        )
+        for doc in docs_resp.get("data") or []:
+            if isinstance(doc, dict) and doc.get("title") and doc.get("doc_id"):
+                existing_by_title[str(doc["title"])] = str(doc["doc_id"])
+    except urllib.error.HTTPError as exc:
+        err_body = exc.read().decode("utf-8", errors="replace")
+        print(f"error: AtomicIQ HTTP {exc.code} listing documents: {err_body}", file=sys.stderr)
+        return 1
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        if args.require_online:
+            print(f"error: network request failed: {exc}", file=sys.stderr)
+            return 1
+        _print_json({"status": "skipped", "reason": "atomiciq_unreachable", "detail": str(exc)}, compact=args.compact)
+        return 0
+
+    synced = 0
+    skipped = 0
+    failed = 0
+    results: list[dict[str, Any]] = []
+    wait_timeout = max(float(args.timeout), 120.0)
+
+    for item in prepared:
+        cached = item["cached"]
+        if not args.force and cached.get("sha256") == item["sha256"]:
+            skipped += 1
+            results.append(
+                {
+                    "path": str(item["path"]),
+                    "status": "skipped_unchanged",
+                    "doc_id": cached.get("doc_id"),
+                    "title": item["title"],
+                }
+            )
+            continue
+
+        replace_doc_id = cached.get("doc_id") or existing_by_title.get(item["title"])
+        body: dict[str, Any] = {
+            "title": item["title"],
+            "content": item["content"],
+            "format": item["format"],
+            "author": args.author,
+            "publication_date": item["publication_date"],
+            "external_id": item["external_id"],
+        }
+        if args.collection_id is not None:
+            body["collection_id"] = args.collection_id
+        if args.topics:
+            body["topics"] = args.topics
+        if replace_doc_id:
+            body["replace_doc_id"] = _normalize_replace_doc_id(str(replace_doc_id))
+
+        try:
+            resp = _api_request(
+                base_url,
+                "POST",
+                "/ext/v1/ingest/text",
+                api_key=api_key,
+                json_body=body,
+                timeout=args.timeout,
+            )
+            job_id = resp.get("job_id")
+            doc_id = resp.get("doc_id") or replace_doc_id
+            final_status = str(resp.get("status") or "submitted").lower()
+            err_msg: str | None = None
+
+            if args.wait and job_id:
+                final_status, polled_doc_id, err_msg = _poll_ingest_job(base_url, api_key, str(job_id), wait_timeout)
+                if polled_doc_id:
+                    doc_id = polled_doc_id
+
+            if final_status in ("failed", "error", "cancelled", "canceled", "timeout"):
+                failed += 1
+                results.append(
+                    {
+                        "path": str(item["path"]),
+                        "status": "failed",
+                        "job_status": final_status,
+                        "job_id": job_id,
+                        "error": err_msg,
+                    }
+                )
+            else:
+                synced += 1
+                cache[item["cache_key"]] = {
+                    "sha256": item["sha256"],
+                    "doc_id": doc_id,
+                    "title": item["title"],
+                    "publication_date": item["publication_date"],
+                    "external_id": item["external_id"],
+                    "synced_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                }
+                if doc_id:
+                    existing_by_title[item["title"]] = str(doc_id)
+                results.append(
+                    {
+                        "path": str(item["path"]),
+                        "status": "synced",
+                        "mode": "update" if replace_doc_id else "create",
+                        "job_id": job_id,
+                        "job_status": final_status,
+                        "doc_id": doc_id,
+                        "title": item["title"],
+                    }
+                )
+        except urllib.error.HTTPError as exc:
+            err_body = exc.read().decode("utf-8", errors="replace")
+            failed += 1
+            results.append({"path": str(item["path"]), "status": "failed", "error": f"HTTP {exc.code}: {err_body}"})
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            failed += 1
+            results.append({"path": str(item["path"]), "status": "failed", "error": str(exc)})
+
+    _save_sync_cache(cache_path, cache)
+    _print_json(
+        {
+            "status": "error" if failed > 0 else "ok",
+            "synced": synced,
+            "skipped": skipped,
+            "failed": failed,
+            "cache_file": str(cache_path),
+            "results": results,
+        },
+        compact=args.compact,
+    )
+    return 1 if failed > 0 else 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = _build_parser()
+    args = parser.parse_args(argv)
+
+    base_url = args.base_url.rstrip("/")
+    parsed_url = urllib.parse.urlparse(base_url)
+    if parsed_url.scheme not in ("http", "https") or not parsed_url.netloc:
+        print(f"error: --base-url must be an http:// or https:// URL, got: {args.base_url!r}", file=sys.stderr)
+        return 2
+
+    if args.command == "gate":
+        return _cmd_gate(args, base_url)
+    if args.command == "sync":
+        return _cmd_sync(args, base_url)
+
+    try:
+        spec = _build_request_spec(args)
+    except (OSError, ValueError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+    url = f"{base_url}{spec['path']}"
+    params = spec.get("params") or {}
+    if params:
+        url = f"{url}?{urllib.parse.urlencode(params)}"
+
+    auth_required = bool(spec.get("auth", True))
+    api_key = _load_api_key()
+
+    headers: dict[str, str] = {"Accept": "application/json"}
+    data: bytes | None = None
+    dry_run_body: Any = None
+
+    if "json" in spec:
+        headers["Content-Type"] = "application/json"
+        dry_run_body = spec["json"]
+        data = json.dumps(spec["json"]).encode("utf-8")
+    elif "raw_body" in spec:
+        headers["Content-Type"] = spec["content_type"]
+        data = spec["raw_body"]
+        dry_run_body = spec["dry_run_body"]
+
+    if args.dry_run:
+        redacted_headers = dict(headers)
+        if auth_required:
+            redacted_headers["Authorization"] = "Bearer <redacted>" if api_key else "<missing>"
+        _print_json(
+            {
+                "method": spec["method"],
+                "url": url,
+                "headers": redacted_headers,
+                "body": dry_run_body,
+            },
+            compact=args.compact,
+        )
+        return 0
+
+    if auth_required:
+        if not api_key:
+            print(
+                "error: AtomicIQ API key not found. Create a scoped key in AtomicIQ "
+                "(http://127.0.0.1:8880 -> Settings -> API & Integrations -> Create API key) "
+                f"and save it to {DEFAULT_KEY_FILE} (`chmod 600 {DEFAULT_KEY_FILE}`) "
+                "or set ATOMICIQ_API_KEY.",
+                file=sys.stderr,
+            )
+            return 2
+        headers["Authorization"] = f"Bearer {api_key}"
+
+    req = urllib.request.Request(url, data=data, method=spec["method"], headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=args.timeout) as resp:
+            body = resp.read().decode("utf-8", errors="replace")
+            try:
+                _print_json(json.loads(body), compact=args.compact)
+            except json.JSONDecodeError:
+                print(body)
+            return 0
+    except urllib.error.HTTPError as exc:
+        err_body = exc.read().decode("utf-8", errors="replace")
+        print(f"error: AtomicIQ HTTP {exc.code}: {err_body}", file=sys.stderr)
+        return 1
+    except TimeoutError:
+        print(f"error: request timed out after {args.timeout:g}s", file=sys.stderr)
+        return 1
+    except (urllib.error.URLError, OSError) as exc:
+        reason = getattr(exc, "reason", None)
+        if isinstance(reason, TimeoutError):
+            print(f"error: request timed out after {args.timeout:g}s", file=sys.stderr)
+        else:
+            print(f"error: network request failed: {reason if reason is not None else exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

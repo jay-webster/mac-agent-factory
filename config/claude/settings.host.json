@@ -10,6 +10,7 @@
       "Read(**/.env.local)",
       "Read(~/.config/secrets/**)",
       "Read(~/.config/openrouter/api_key)",
+      "Read(~/.config/atomiciq/api_key)",
       "Read(~/.ssh/id_ed25519)",
       "Read(~/.ssh/id_rsa)"
     ]

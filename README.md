@@ -179,6 +179,14 @@ If you want an external GitHub Actions bot that posts inline PR comments automat
 - **Playwright CLI skill:** `playwright-cli install --skills`
 - **Code/doc knowledge graph:** `graphifyy` (installed on `--role laptop`)
 
+### Local Grounded Knowledge Base (`--with-atomiciq`, Optional)
+NOLA AI **AtomicIQ** runs optionally as an experimental, offline-safe local knowledge base on your Apple Silicon host (`http://127.0.0.1:8880`, tunneled via SSH `LocalForward` when uncommented in `config/ssh/config.template`). Default `./bootstrap.sh` runs leave AtomicIQ uninstalled.
+- Enable during provisioning with `./bootstrap.sh --role <host|laptop> --with-atomiciq` to install:
+  - `~/.local/bin/aiq` CLI (`/ext/v1` search, grounded `ask`, claim `validate`, symbolic `rules`, `conflicts`, idempotent `sync`, and offline-safe pre-PR `gate`)
+  - [`skills/atomiciq/SKILL.md`](skills/atomiciq/SKILL.md) and optional workflow rule [`config/rules/optional/atomiciq-workflow.md`](config/rules/optional/atomiciq-workflow.md)
+  - On `--role host`: `~/.local/bin/atomiciq-headless.sh` and `com.agentfactory.atomiciq` LaunchAgent to keep the headless AtomicIQ daemon healthy (`8880`) without leaving a desktop window open
+- Requires installing the AtomicIQ macOS app separately on the host and saving a scoped API key in `~/.config/atomiciq/api_key` (`chmod 600`).
+
 ---
 
 ## Upstream Attribution
@@ -191,3 +199,4 @@ If you want an external GitHub Actions bot that posts inline PR comments automat
 - [Pi Coding Agent](https://github.com/badlogic/pi-mono)
 - [Semgrep](https://github.com/semgrep/semgrep)
 - [TypeSafe Jev (`typesafe/jev-1.16`) via OpenRouter Decisions API](https://openrouter.ai)
+- [NOLA AI AtomicIQ](https://nola-ai.com/) (optional `--with-atomiciq`)

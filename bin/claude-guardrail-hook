@@ -17,12 +17,16 @@ PROTECTED_ENV_EXCEPTIONS = (".example", ".sample", ".template")
 SENSITIVE_COMMAND_PATHS = (
     "~/.config/secrets",
     "~/.config/openrouter/api_key",
+    "~/.config/atomiciq/api_key",
     f"{HOME}/.config/secrets",
     f"{HOME}/.config/openrouter/api_key",
+    f"{HOME}/.config/atomiciq/api_key",
     "$HOME/.config/secrets",
     "$HOME/.config/openrouter/api_key",
+    "$HOME/.config/atomiciq/api_key",
     "${HOME}/.config/secrets",
     "${HOME}/.config/openrouter/api_key",
+    "${HOME}/.config/atomiciq/api_key",
 )
 
 SENSITIVE_SSH_KEYS = (
@@ -70,12 +74,13 @@ def _check_file_path(raw_path: str) -> str | None:
 
     secrets_dir = HOME / ".config" / "secrets"
     openrouter_key = HOME / ".config" / "openrouter" / "api_key"
+    atomiciq_key = HOME / ".config" / "atomiciq" / "api_key"
     ssh_dir = HOME / ".ssh"
 
     for cand in candidates:
         if cand == secrets_dir or secrets_dir in cand.parents:
             return f"Blocked by guardrail hook: access to {raw_path!r} (~/.config/secrets) is prohibited."
-        if cand == openrouter_key:
+        if cand in (openrouter_key, atomiciq_key):
             return f"Blocked by guardrail hook: access to {raw_path!r} API key file is prohibited."
         if cand.parent == ssh_dir and lower_name.startswith("id_") and not lower_name.endswith(".pub"):
             return f"Blocked by guardrail hook: access to private SSH key {raw_path!r} is prohibited."
