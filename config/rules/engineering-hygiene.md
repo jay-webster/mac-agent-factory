@@ -1,9 +1,9 @@
 ---
 trigger: always_on
-description: "Standing engineering standards for pragmatic code comments and keeping README.md current."
+description: "Standing engineering standards for pragmatic code comments, README freshness, and automated pre-PR simplification."
 ---
 
-# Global Engineering Hygiene: Comments & README Maintenance
+# Global Engineering Hygiene: Comments, README & Pre-PR Simplification
 
 Apply these standards across all repositories whenever writing or modifying code, SQL, tests, or documentation:
 
@@ -15,3 +15,9 @@ Apply these standards across all repositories whenever writing or modifying code
 ## 2. README Freshness
 - **Update `README.md` alongside features:** Whenever adding or changing major features, modules, tactics, CLI commands, configuration flags, or architectural milestones, update `README.md` in the same changeset so documentation stays accurate.
 - **Keep `README.md` durable:** Document current capabilities and verified commands cleanly without transient PR numbers or personal names.
+
+## 3. Automated Pre-PR Simplification & Gate Order
+Before pushing a PR-ready branch or opening a pull request, follow the **Tests → Simplify → Bugbot** order so `local-bugbot` only runs once on the final code:
+1. Confirm the repository's tests/linters pass cleanly (for example `./scripts/check.sh`, `pytest`, or `npm test`).
+2. Whenever the diff changes **`>= 40` lines of source code** (skip docs-only/config-only diffs and smaller `< 40`-line surgical edits unless explicitly requested), automatically run a diff-scoped `simplify` pass (`~/.agents/skills/simplify/SKILL.md` in Antigravity/Gemini, or `/simplify` in Claude Code) before final review.
+3. If `simplify` edited code, re-run the test/lint suite, then run `local-bugbot --base main` once as the final pre-PR gate. If `local-bugbot` flags defects, fix them and re-run verification + `local-bugbot` until clean.

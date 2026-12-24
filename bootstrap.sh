@@ -174,7 +174,7 @@ fi
 
 # 9. Skills & Gemini/Claude symlinks
 echo "==> Wiring skills into Gemini and Claude Code"
-for skill in jev-decisions insecure-defaults; do
+for skill in jev-decisions insecure-defaults simplify; do
   run mkdir -p "$HOME/.agents/skills/$skill"
   if [[ "$DRY_RUN" -eq 1 ]]; then
     echo "[dry-run] rsync -a $SCRIPT_DIR/skills/$skill/ $HOME/.agents/skills/$skill/"
@@ -190,6 +190,8 @@ for skill in jev-decisions insecure-defaults differential-review supply-chain-ri
   run ln -sfn "$HOME/.agents/skills/$skill" "$HOME/.gemini/config/skills/$skill"
   run ln -sfn "$HOME/.agents/skills/$skill" "$HOME/.claude/skills/$skill"
 done
+# Wire simplify only for Gemini/Antigravity so Claude Code's native built-in /simplify is not shadowed.
+run ln -sfn "$HOME/.agents/skills/simplify" "$HOME/.gemini/config/skills/simplify"
 
 # 10. Host LaunchAgents
 if [[ "$ROLE" == "host" ]]; then
